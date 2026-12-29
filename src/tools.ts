@@ -4,15 +4,22 @@ import { Lifecycle, PodBridgeError, slug, startInput } from "./lifecycle";
 import { makePresigner, readJson } from "./r2";
 import { parameterShape, patchWorkflow } from "./workflow";
 import sdxl from "../presets/workflows/sdxl_txt2img.json";
+import photoSdxl from "../presets/workflows/photo_sdxl.json";
 import flux from "../presets/workflows/flux_txt2img.json";
 import wan from "../presets/workflows/wan_txt2video.json";
 import defaultProfile from "../presets/profiles/default.json";
 import illustrious from "../presets/profiles/sdxl_illustrious.json";
+import photoSdxlProfile from "../presets/profiles/photo_sdxl.json";
 import fluxProfile from "../presets/profiles/flux_dev.json";
 import wanProfile from "../presets/profiles/wan_video.json";
 
-const workflows: Record<string, unknown> = { sdxl_txt2img: sdxl, flux_txt2img: flux, wan_txt2video: wan };
-const profiles = { default: defaultProfile, sdxl_illustrious: illustrious, flux_dev: fluxProfile, wan_video: wanProfile };
+const workflows: Record<string, { description: string }> = {
+  sdxl_txt2img: sdxl, photo_sdxl: photoSdxl, flux_txt2img: flux, wan_txt2video: wan,
+};
+const profiles = {
+  default: defaultProfile, sdxl_illustrious: illustrious, photo_sdxl: photoSdxlProfile,
+  flux_dev: fluxProfile, wan_video: wanProfile,
+};
 const cursor = z.string().min(1).max(8192).optional();
 const listInput = z.object({
   workflow_cursor: cursor, profile_cursor: cursor,
@@ -72,7 +79,7 @@ async function list({ env }: ToolContext, input: z.infer<typeof listInput>) {
     };
   }
   return {
-    workflows: entries(templates, "workflows/", { sdxl_txt2img: sdxl, flux_txt2img: flux, wan_txt2video: wan }, input.workflow_cursor),
+    workflows: entries(templates, "workflows/", workflows, input.workflow_cursor),
     profiles: entries(modelProfiles, "profiles/", profiles, input.profile_cursor),
     ...(assets && { assets: {
       items: assets.objects.map(({ key, size, uploaded }) => ({ key, size_bytes: size, uploaded_at: uploaded.toISOString() })),

@@ -1,0 +1,13 @@
+{
+  "description": "Two-stage photorealistic SDXL profile with a LUSTIFY checkpoint and 4x-UltraSharp upscaler. To use Big Lust or BigASP, update the checkpoint path and the workflow's checkpoint_name.",
+  "models": [
+    {
+      "path": "checkpoints/lustify.safetensors",
+      "optional": false
+    },
+    {
+      "path": "upscale_models/4x-UltraSharp.pth",
+      "optional": false
+    }
+  ]
+}

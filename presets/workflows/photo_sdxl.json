@@ -1,0 +1,96 @@
+{
+  "description": "Two-stage photorealistic SDXL portrait workflow with native ComfyUI nodes, a 1.5x high-resolution pass, and skin texture refinement.",
+  "defaults": {
+    "prompt": "Candid photograph of an adult in a linen shirt by a cafe window, relaxed expression, soft natural daylight, realistic skin texture and fine pores, muted colors, shallow depth of field, 50 mm lens",
+    "negative_prompt": "cartoon, anime, 3d render, cgi, illustration, plastic skin, airbrushed, oversaturated, deformed, bad anatomy, extra fingers, blurry, watermark, text",
+    "width": 896,
+    "height": 1344,
+    "steps": 28,
+    "cfg": 5,
+    "seed": 1,
+    "batch_size": 1,
+    "checkpoint_name": "lustify.safetensors",
+    "upscale_model": "4x-UltraSharp.pth",
+    "sampler_name": "dpmpp_2m",
+    "scheduler": "karras",
+    "hires_scale_by": 0.375,
+    "hires_steps": 18,
+    "hires_denoise": 0.36
+  },
+  "workflow": {
+    "1": {
+      "class_type": "CheckpointLoaderSimple",
+      "inputs": { "ckpt_name": "{{checkpoint_name}}" }
+    },
+    "2": {
+      "class_type": "CLIPTextEncode",
+      "inputs": { "clip": ["1", 1], "text": "{{prompt}}" }
+    },
+    "3": {
+      "class_type": "CLIPTextEncode",
+      "inputs": { "clip": ["1", 1], "text": "{{negative_prompt}}" }
+    },
+    "4": {
+      "class_type": "EmptyLatentImage",
+      "inputs": { "width": "{{width}}", "height": "{{height}}", "batch_size": "{{batch_size}}" }
+    },
+    "5": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": ["1", 0],
+        "positive": ["2", 0],
+        "negative": ["3", 0],
+        "latent_image": ["4", 0],
+        "seed": "{{seed}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "sampler_name": "{{sampler_name}}",
+        "scheduler": "{{scheduler}}",
+        "denoise": 1
+      }
+    },
+    "6": {
+      "class_type": "VAEDecode",
+      "inputs": { "samples": ["5", 0], "vae": ["1", 2] }
+    },
+    "7": {
+      "class_type": "UpscaleModelLoader",
+      "inputs": { "model_name": "{{upscale_model}}" }
+    },
+    "8": {
+      "class_type": "ImageUpscaleWithModel",
+      "inputs": { "upscale_model": ["7", 0], "image": ["6", 0] }
+    },
+    "9": {
+      "class_type": "ImageScaleBy",
+      "inputs": { "image": ["8", 0], "upscale_method": "lanczos", "scale_by": "{{hires_scale_by}}" }
+    },
+    "10": {
+      "class_type": "VAEEncode",
+      "inputs": { "pixels": ["9", 0], "vae": ["1", 2] }
+    },
+    "11": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": ["1", 0],
+        "positive": ["2", 0],
+        "negative": ["3", 0],
+        "latent_image": ["10", 0],
+        "seed": "{{seed}}",
+        "steps": "{{hires_steps}}",
+        "cfg": "{{cfg}}",
+        "sampler_name": "{{sampler_name}}",
+        "scheduler": "{{scheduler}}",
+        "denoise": "{{hires_denoise}}"
+      }
+    },
+    "12": {
+      "class_type": "VAEDecode",
+      "inputs": { "samples": ["11", 0], "vae": ["1", 2] }
+    },
+    "13": {
+      "class_type": "SaveImage",
+      "inputs": { "images": ["12", 0], "filename_prefix": "photo_sdxl" }
+    }
+  }
+}

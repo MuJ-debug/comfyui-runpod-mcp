@@ -145,8 +145,14 @@ describe("Worker HTTP and MCP tools", () => {
       "download_model_to_r2", "sync_to_r2", "open_webui_url", "stop_comfyui",
     ]);
     expect(await success("list_workflows")).toMatchObject({
-      workflows: { items: expect.arrayContaining([{ name: "sdxl_txt2img", description: expect.any(String), source: "bundled" }]) },
-      profiles: { items: expect.arrayContaining([{ name: "default", description: expect.any(String), source: "bundled" }]) },
+      workflows: { items: expect.arrayContaining([
+        { name: "sdxl_txt2img", description: expect.any(String), source: "bundled" },
+        { name: "photo_sdxl", description: expect.any(String), source: "bundled" },
+      ]) },
+      profiles: { items: expect.arrayContaining([
+        { name: "default", description: expect.any(String), source: "bundled" },
+        { name: "photo_sdxl", description: expect.any(String), source: "bundled" },
+      ]) },
     });
     await bucket.put("workflows/custom.json", JSON.stringify(workflow));
     await bucket.put("models/checkpoints/a.safetensors", "first");
@@ -160,6 +166,37 @@ describe("Worker HTTP and MCP tools", () => {
     });
     expect((await success("list_workflows", { assets: "models", limit: 1, asset_cursor: "1" })).assets)
       .toMatchObject({ items: [{ key: "models/checkpoints/b.safetensors" }], next_cursor: null });
+  });
+
+  it("submits the bundled photo_sdxl workflow with overrides", async () => {
+    const { bucket, success } = fixture();
+    await bucket.put(activeKey, JSON.stringify({
+      name: "comfy-mcp-test", pod_id: "test-pod", bridge_token: "bridge-token",
+      gpu_type: "Test GPU", profile: "photo_sdxl",
+    }));
+    const request = vi.fn<typeof fetch>(async (url, init) => {
+      expect(url).toBe(bridge + "/jobs");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        workflow: {
+          "1": { inputs: { ckpt_name: "bigasp.safetensors" } },
+          "2": { inputs: { text: "Candid portrait in daylight" } },
+          "7": { inputs: { model_name: "4x-UltraSharp.pth" } },
+          "11": { inputs: { steps: 14, denoise: 0.3 } },
+          "13": { class_type: "SaveImage", inputs: { filename_prefix: "photo_sdxl" } },
+        },
+      });
+      return Response.json({ job_id: generationId, status: "queued" }, { status: 202 });
+    });
+    vi.stubGlobal("fetch", request);
+
+    expect(await success("submit_generation", {
+      workflow: "photo_sdxl",
+      prompt: "Candid portrait in daylight",
+      extra_params: { checkpoint_name: "bigasp.safetensors", hires_steps: 14, hires_denoise: 0.3 },
+    })).toEqual({ job_id: generationId, status: "queued" });
+    expect(bucket.get).toHaveBeenCalledWith("workflows/photo_sdxl.json");
+    expect(request).toHaveBeenCalledTimes(1);
   });
 
   it("starts a pod, queues all job types and signs persisted generation outputs after termination", async () => {

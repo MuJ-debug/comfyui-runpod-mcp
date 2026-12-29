@@ -109,15 +109,17 @@ Pod 端口说明：
 
 ```text
 1. list_workflows()
-2. start_comfyui({ "profile": "default" })
+2. start_comfyui({ "profile": "photo_sdxl" })
 3. get_status()                      # 轮询直到 status == "ready"
-4. submit_generation({ "workflow": "flux_txt2img", "prompt": "a misty pine forest at dawn", ... })
+4. submit_generation({ "workflow": "photo_sdxl", "prompt": "Candid portrait in soft window light" })
 5. get_generation_result({ "job_id": "<第 4 步返回的 job_id>" })   # 轮询直到 completed
 6. 在 24 小时内访问 download_url 下载成品
 7. stop_comfyui()                    # 可选；不调用则空闲后自动销毁
 ```
 
 > `start_comfyui` 会立即返回 `booting`，请用 `get_status` 持续轮询到 `ready` 再提交生成任务。Pod 启动阶段依次为 `booting` → `syncing_models` → `starting_comfyui` → `ready`（失败时可见 `bootstrap_error`）。
+
+`photo_sdxl` 使用 ComfyUI 原生节点分两阶段生成写实人像。先用 LUSTIFY 生成，再用 4x-UltraSharp 放大并缩放到 1.5 倍分辨率，最后细化皮肤纹理（默认从 896 × 1344 到 1344 × 2016）。启动前请将 `checkpoints/lustify.safetensors` 和 `upscale_models/4x-UltraSharp.pth` 上传到 R2 的 `models/` 下。换用 Big Lust 或 BigASP 时，更新 profile 的 checkpoint 路径，并在提交时通过 `extra_params.checkpoint_name` 指定相同的文件名。
 
 ---
 
@@ -458,7 +460,7 @@ Pod 使用**临时容器盘**，没有持久化卷；R2 才是真正的持久化
   - `text_encoders/clip_l.safetensors`
   - `vae/ae.safetensors`
 - `optional`：布尔值，默认 `false`。`false` 的模型在 R2 中缺失会导致 Pod 启动同步失败；`true` 的模型缺失时会打印 skip 并继续启动。
-- Pod 启动时按以下顺序查找 profile：先读 R2 `profiles/<name>.json`；如果 R2 没有，再回退到镜像内置的 `profiles/<name>.json`（内置有 `default`、`sdxl_illustrious`、`flux_dev`、`wan_video`）。
+- Pod 启动时按以下顺序查找 profile：先读 R2 `profiles/<name>.json`；如果 R2 没有，再回退到镜像内置的 `profiles/<name>.json`（内置有 `default`、`sdxl_illustrious`、`photo_sdxl`、`flux_dev`、`wan_video`）。
 - 自定义 profile **必须上传到 R2 的 `profiles/<name>.json`** 才能被 Worker/Pod 使用。
 
 ### 5.3 工作流格式（`presets/workflows/<name>.json`）
