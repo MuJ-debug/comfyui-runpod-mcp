@@ -12,7 +12,7 @@
 |---|---|
 | **零云服务器费用** | Remote MCP Server 托管在 **Cloudflare Workers 免费版**，没有常驻 VPS 费用；GPU Pod 由 RunPod 按量计费，任务结束或闲置后自动销毁。 |
 | **低存储成本** | 模型、工作流、成品全部放在 **Cloudflare R2**：前 10 GB 存储免费，**出站流量 $0**。生成结果由 Pod 直接上传 R2，不经过 Worker 转发。 |
-| **全球不缺卡** | 只使用 **RunPod Secure Cloud**，按优先级自动尝试多个 GPU 型号（默认：RTX 4090 → A40 → L40S → RTX 5090），某个卡型无库存/容量不足时自动回退下一个。 |
+| **全球不缺卡** | 只使用 **RunPod Secure Cloud**，按优先级自动尝试 8 个 GPU 型号，某个卡型无库存/容量不足时自动回退下一个。 |
 | **大文件 / 视频不卡顿** | 模型同步和成品上传由 Pod 内的 `s5cmd` 直连 R2；`get_generation_result` 只返回 **24 小时有效的 R2 预签名直链**，客户端直接下载，不占用 Worker 带宽。支持图片缩略图和分页。 |
 | **闲置自动销毁防忘关机** | Pod 内 sidecar watchdog 在无任务、队列为空达到 `IDLE_TIMEOUT_MINUTES`（默认 15 分钟）后，调用 RunPod API 终止 Pod；也可以随时调用 `stop_comfyui` 手动销毁。 |
 | **RunPod 海外高速代下模型** | `download_model_to_r2` 让 RunPod 节点直接下载公开 HTTPS 模型文件，落到 Pod 本地后自动转存 R2，避免本地网络或带宽瓶颈。 |
@@ -176,7 +176,7 @@ npx wrangler r2 bucket create comfyui-assets
    - 端口：`8188/http`、`8189/http`
    - 重启策略：`NEVER`（v2 API 下同时设置 `terminateOnExit: true`）
 4. 默认 GPU 尝试顺序为：
-   `NVIDIA GeForce RTX 4090` → `NVIDIA A40` → `NVIDIA L40S` → `NVIDIA GeForce RTX 5090`
+   `NVIDIA GeForce RTX 4090` → `NVIDIA A40` → `NVIDIA L40S` → `NVIDIA RTX PRO 4500 Blackwell` → `NVIDIA L4` → `NVIDIA RTX 4000 Ada Generation` → `NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb` → `NVIDIA GeForce RTX 5090`
    如果全部无容量，会返回 `No requested GPU has available Secure Cloud capacity.`，稍后重试或通过 `RUNPOD_GPU_PREFERENCE` / `gpu_preference` 调整候选列表即可。
 5. 可选：如果你想为 Pod 内部“空闲自毁”单独使用一把 API Key，可以再创建一个 Key，配置为 Worker secret `RUNPOD_TERMINATION_API_KEY`；不设置时自动回退使用 `RUNPOD_API_KEY`。
 

@@ -51,7 +51,7 @@ export class PodBridgeError extends Error {
 export class Lifecycle {
   readonly runpod: RunPod;
 
-  constructor(private readonly env: Env, private readonly request: typeof fetch = fetch) {
+  constructor(private readonly env: Env, private readonly request: typeof fetch = (input, init) => fetch(input, init)) {
     const version = env.RUNPOD_API_VERSION ?? "v2";
     if (version !== "v1" && version !== "v2") throw new Error("Invalid RUNPOD_API_VERSION.");
     this.runpod = new RunPod(env.RUNPOD_API_KEY, version, request);
@@ -97,9 +97,10 @@ export class Lifecycle {
   }
 
   async bridge(active: ActivePod, path: string, body?: unknown): Promise<unknown> {
+    const request = this.request;
     let response: Response;
     try {
-      response = await this.request(podUrl(active.pod_id, 8189) + path, {
+      response = await request(podUrl(active.pod_id, 8189) + path, {
         method: body === undefined ? "GET" : "POST",
         body: body === undefined ? undefined : JSON.stringify(body),
         redirect: "manual",

@@ -7,6 +7,17 @@ const v2 = "https://api.runpod.io/v2/pods";
 const v1 = "https://rest.runpod.io/v1/pods";
 
 describe("RunPod REST client", () => {
+  it("calls an injected fetch without binding it to the client", async () => {
+    const request = vi.fn<typeof fetch>(async function (this: unknown) {
+      if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+      return Response.json({ id: "pod123", status: "RUNNING" });
+    });
+    const client = new RunPod("api-token", "v2", request);
+
+    await expect(client.get("pod123")).resolves.toEqual({ id: "pod123", status: "RUNNING" });
+    expect(request.mock.contexts).toEqual([undefined]);
+  });
+
   it("tries GPUs in order after explicit capacity errors and persists each attempt before POST", async () => {
     const events: string[] = [];
     const request = vi.fn<typeof fetch>(async (_url, init) => {
@@ -40,6 +51,21 @@ describe("RunPod REST client", () => {
     });
   });
 
+  it("tries the next GPU when RunPod v2 reports no longer having any instances available", async () => {
+    const gpuPreference = gpus.slice(0, 2);
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({
+        detail: "There are no longer any instances available with the requested specifications. Please refresh and try again.",
+        status: 400,
+        title: "Bad Request",
+      }, { status: 400 }))
+      .mockResolvedValueOnce(Response.json({ id: "pod123", status: "RUNNING" }, { status: 201 }));
+
+    await expect(new RunPod("api-token", "v2", request).create(options, gpuPreference))
+      .resolves.toMatchObject({ pod: { id: "pod123" }, gpuType: gpuPreference[1] });
+    expect(request.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).gpu.id)).toEqual(gpuPreference);
+  });
+
   it("uses v1 request fields and falls back to the selected GPU if the response omits it", async () => {
     const request = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ id: "pod-v1", desiredStatus: "RUNNING" }));
     const result = await new RunPod("api-token", "v1", request).create(options, gpus);
@@ -62,17 +88,20 @@ describe("RunPod REST client", () => {
   });
 
   it.each([
-    ["authorization", () => Response.json({ detail: "provider response may include sensitive data" }, { status: 401 }), 401],
-    ["non-capacity server failure", () => new Response("temporarily unavailable", { status: 503 }), 503],
-    ["invalid success payload", () => Response.json({ id: "/invalid" }), 0],
-    ["network failure", () => { throw new Error("private connection details"); }, 0],
-  ] as const)("stops after a %s and returns a sanitized error", async (_label, respond, status) => {
+    ["authorization failure", () => Response.json({
+      detail: "Authorization: Bearer api-token", message: "COMFY_WEBUI_PASSWORD=private-value", title: "secret-title",
+    }, { status: 401 }), 401, "Authentication failed."],
+    ["non-capacity server failure", () => new Response("private upstream details", { status: 503 }),
+      503, "The service is temporarily unavailable."],
+    ["invalid success payload", () => Response.json({ id: "/invalid" }), 0, undefined],
+    ["network failure", () => { throw new Error("private connection details"); }, 0, undefined],
+  ] as const)("stops after a %s and returns a sanitized error", async (_label, respond, status, detail) => {
     const request = vi.fn<typeof fetch>(async () => respond());
     const operation = new RunPod("api-token", "v2", request).create(options, gpus);
     await expect(operation).rejects.toBeInstanceOf(RunPodError);
     await expect(operation).rejects.toMatchObject({
-      status, capacity: false,
-      message: status ? `RunPod API returned HTTP ${status}.` : "RunPod API timed out or returned an invalid response.",
+      status, capacity: false, detail,
+      message: status ? `RunPod API returned HTTP ${status}. ${detail}` : "RunPod API timed out or returned an invalid response.",
     });
     expect(request).toHaveBeenCalledTimes(1);
   });

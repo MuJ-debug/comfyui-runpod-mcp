@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import worker from "../src/index";
 import type { Env } from "../src/config";
+import { Lifecycle } from "../src/lifecycle";
 import type { Bucket } from "../src/r2";
 
 const endpoint = "https://worker.example/mcp";
@@ -99,6 +100,26 @@ function fixture() {
 afterEach(() => vi.unstubAllGlobals());
 
 describe("Worker HTTP and MCP tools", () => {
+  it.each(["default", "injected"])("calls RunPod and the sidecar with a Workers-compatible %s fetch", async (mode) => {
+    const { env, bucket } = fixture();
+    const active = { pod_id: "test-pod", gpu_type: "test-gpu", profile: "default", name: "test", bridge_token: "bridge-token" };
+    await bucket.put(activeKey, JSON.stringify(active));
+    const request = vi.fn<typeof fetch>(async function (this: unknown, input) {
+      if (this !== undefined && this !== globalThis) throw new TypeError("Illegal invocation");
+      if (input === provider + "/test-pod") return Response.json({ id: "test-pod", status: "RUNNING" });
+      if (input === bridge + "/health") {
+        return Response.json({ status: "ready", queue_depth: 0, idle_shutdown_seconds: null, active_jobs: 0 });
+      }
+      throw new Error(`Unexpected request: ${input}`);
+    });
+    vi.stubGlobal("fetch", request);
+    const lifecycle = new Lifecycle(env, mode === "injected" ? globalThis.fetch : undefined);
+
+    await expect(lifecycle.status()).resolves.toMatchObject({ status: "ready", runpod_status: "RUNNING" });
+    expect(request.mock.calls.map(([input]) => input)).toEqual([provider + "/test-pod", bridge + "/health"]);
+    expect(request.mock.contexts).toEqual([undefined, undefined]);
+  });
+
   it("serves public health with no caching and returns 404 on another route", async () => {
     const { env, bucket } = fixture();
     const response = await worker.fetch(new Request("https://worker.example/health"), env);

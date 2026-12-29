@@ -1,7 +1,14 @@
 import { z } from "zod";
 
 export const DEFAULT_GPUS = [
-  "NVIDIA GeForce RTX 4090", "NVIDIA A40", "NVIDIA L40S", "NVIDIA GeForce RTX 5090",
+  "NVIDIA GeForce RTX 4090",
+  "NVIDIA A40",
+  "NVIDIA L40S",
+  "NVIDIA RTX PRO 4500 Blackwell",
+  "NVIDIA L4",
+  "NVIDIA RTX 4000 Ada Generation",
+  "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb",
+  "NVIDIA GeForce RTX 5090",
 ] as const;
 export const podIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,59}$/i);
 const podSchema = z.object({
@@ -46,24 +53,47 @@ interface CreateV1 {
 export const runpodStatus = (pod: Pod) => pod.status ?? pod.desiredStatus ?? "UNKNOWN";
 export const podStopped = (status: string) => ["TERMINATED", "EXITED", "ERROR"].includes(status);
 
+// Provider error bodies can echo credentials or pod environment variables.
+const httpErrorDetails: Readonly<Partial<Record<number, string>>> = {
+  400: "The request was invalid.",
+  401: "Authentication failed.",
+  403: "Access was denied.",
+  404: "The resource was not found.",
+  408: "The request timed out.",
+  409: "The request conflicted with the current resource state.",
+  422: "The request failed validation.",
+  429: "The rate limit was exceeded.",
+  502: "An upstream service failed.",
+  503: "The service is temporarily unavailable.",
+  504: "An upstream service timed out.",
+};
+
 export class RunPodError extends Error {
+  readonly detail: string | undefined;
+
   constructor(public readonly status: number, public readonly capacity = false) {
-    super(status ? `RunPod API returned HTTP ${status}.` : "RunPod API timed out or returned an invalid response.");
+    const detail = capacity ? "Requested GPU capacity is unavailable."
+      : httpErrorDetails[status] ?? (status >= 500 && status < 600 ? "The service encountered an error."
+        : status >= 400 && status < 500 ? "The request was rejected." : undefined);
+    super(status ? `RunPod API returned HTTP ${status}.${detail ? ` ${detail}` : ""}`
+      : "RunPod API timed out or returned an invalid response.");
+    this.detail = detail;
   }
 }
 
 export class RunPod {
   private readonly base: string;
   constructor(private readonly apiKey: string, readonly version: ApiVersion = "v2",
-    private readonly request: typeof fetch = fetch) {
+    private readonly request: typeof fetch = (input, init) => fetch(input, init)) {
     this.base = version === "v1" ? "https://rest.runpod.io/v1/pods" : "https://api.runpod.io/v2/pods";
   }
 
   private async call(path: string, init: RequestInit = {}) {
     if (!this.apiKey) throw new Error("Configure RUNPOD_API_KEY.");
+    const request = this.request;
     let response: Response;
     try {
-      response = await this.request(this.base + path, {
+      response = await request(this.base + path, {
         ...init,
         redirect: "manual",
         headers: {
@@ -71,7 +101,7 @@ export class RunPod {
           ...(init.body ? { "Content-Type": "application/json" } : {}),
           ...init.headers,
         },
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(20_000),
       });
     } catch {
       throw new RunPodError(0);
@@ -83,7 +113,7 @@ export class RunPod {
     const error = await response.json().catch(() => ({})) as Record<string, unknown> | null;
     const detail = [error?.title, error?.detail, error?.message].filter((value) => typeof value === "string").join(" ");
     const capacity = [400, 404, 409, 422, 503].includes(response.status) &&
-      /capacity|out of stock|insufficient (?:gpu|resources)|not enough (?:free |available )?(?:gpu|resources)|no (?:available |eligible )?(?:gpu|machines?|instances?)\b|unable to find (?:a |an )?(?:machine|instance)|(?:gpu|resource)s? (?:is |are )?(?:unavailable|not available)/i.test(detail);
+      /capacity|out of stock|insufficient (?:gpu|resources)|not enough (?:free |available )?(?:gpu|resources)|no (?:available |eligible )?(?:gpu|machines?|instances?)\b|no longer (?:any )?(?:gpu|machine|instance)s? available\b|unable to find (?:a |an )?(?:machine|instance)|(?:gpu|resource)s? (?:is |are )?(?:unavailable|not available)/i.test(detail);
     throw new RunPodError(response.status, capacity);
   }
 
