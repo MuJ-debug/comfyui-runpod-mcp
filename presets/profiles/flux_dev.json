@@ -1,0 +1,21 @@
+{
+  "description": "FLUX.1 dev split weights. Edit filenames to match your licensed assets.",
+  "models": [
+    {
+      "path": "diffusion_models/flux1-dev.safetensors",
+      "optional": false
+    },
+    {
+      "path": "text_encoders/clip_l.safetensors",
+      "optional": false
+    },
+    {
+      "path": "text_encoders/t5xxl_fp8_e4m3fn.safetensors",
+      "optional": false
+    },
+    {
+      "path": "vae/ae.safetensors",
+      "optional": false
+    }
+  ]
+}

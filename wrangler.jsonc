@@ -1,0 +1,15 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "comfyui-runpod-mcp",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "r2_buckets": [
+    { "binding": "R2_BUCKET", "bucket_name": "comfyui-assets" }
+  ],
+  "vars": {
+    "R2_BUCKET_NAME": "comfyui-assets",
+    "IDLE_TIMEOUT_MINUTES": "15"
+    // Set RUNPOD_CONTAINER_IMAGE to your published image or pass it as a Worker secret.
+    // Set RUNPOD_GPU_PREFERENCE to a comma-separated list to override the default order.
+  }
+}

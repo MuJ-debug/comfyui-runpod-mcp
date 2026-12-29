@@ -1,0 +1,9 @@
+{
+  "description": "SDXL or Illustrious checkpoint. Replace the placeholder filename.",
+  "models": [
+    {
+      "path": "checkpoints/your-sdxl.safetensors",
+      "optional": false
+    }
+  ]
+}

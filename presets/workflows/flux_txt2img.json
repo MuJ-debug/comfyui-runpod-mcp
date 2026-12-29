@@ -1,0 +1,130 @@
+{
+  "description": "FLUX.1 dev text-to-image starter with a separate diffusion model, CLIP-L, T5 and AE.",
+  "defaults": {
+    "prompt": "A misty pine forest at dawn",
+    "negative_prompt": "",
+    "width": 1024,
+    "height": 1024,
+    "steps": 25,
+    "cfg": 1,
+    "seed": 1,
+    "batch_size": 1,
+    "guidance": 3.5,
+    "unet_name": "flux1-dev.safetensors",
+    "clip_l": "clip_l.safetensors",
+    "t5": "t5xxl_fp8_e4m3fn.safetensors",
+    "vae": "ae.safetensors"
+  },
+  "workflow": {
+    "1": {
+      "class_type": "UNETLoader",
+      "inputs": {
+        "unet_name": "{{unet_name}}",
+        "weight_dtype": "fp8_e4m3fn"
+      }
+    },
+    "2": {
+      "class_type": "DualCLIPLoader",
+      "inputs": {
+        "clip_name1": "{{clip_l}}",
+        "clip_name2": "{{t5}}",
+        "type": "flux",
+        "device": "default"
+      }
+    },
+    "3": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "text": "{{prompt}}"
+      }
+    },
+    "4": {
+      "class_type": "FluxGuidance",
+      "inputs": {
+        "conditioning": [
+          "3",
+          0
+        ],
+        "guidance": "{{guidance}}"
+      }
+    },
+    "5": {
+      "class_type": "CLIPTextEncode",
+      "inputs": {
+        "clip": [
+          "2",
+          0
+        ],
+        "text": "{{negative_prompt}}"
+      }
+    },
+    "6": {
+      "class_type": "EmptySD3LatentImage",
+      "inputs": {
+        "width": "{{width}}",
+        "height": "{{height}}",
+        "batch_size": "{{batch_size}}"
+      }
+    },
+    "7": {
+      "class_type": "KSampler",
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "positive": [
+          "4",
+          0
+        ],
+        "negative": [
+          "5",
+          0
+        ],
+        "latent_image": [
+          "6",
+          0
+        ],
+        "seed": "{{seed}}",
+        "steps": "{{steps}}",
+        "cfg": "{{cfg}}",
+        "sampler_name": "euler",
+        "scheduler": "simple",
+        "denoise": 1
+      }
+    },
+    "8": {
+      "class_type": "VAELoader",
+      "inputs": {
+        "vae_name": "{{vae}}"
+      }
+    },
+    "9": {
+      "class_type": "VAEDecode",
+      "inputs": {
+        "samples": [
+          "7",
+          0
+        ],
+        "vae": [
+          "8",
+          0
+        ]
+      }
+    },
+    "10": {
+      "class_type": "SaveImage",
+      "inputs": {
+        "images": [
+          "9",
+          0
+        ],
+        "filename_prefix": "flux"
+      }
+    }
+  }
+}

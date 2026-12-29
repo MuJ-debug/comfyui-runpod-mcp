@@ -1,0 +1,17 @@
+{
+	admin off
+	auto_https off
+}
+
+:8188 {
+	basic_auth bcrypt "ComfyUI" {
+		comfy {$COMFY_WEBUI_PASSWORD_HASH}
+	}
+	header {
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+	}
+	reverse_proxy 127.0.0.1:8190 {
+		header_up -Authorization
+	}
+}

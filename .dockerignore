@@ -1,0 +1,11 @@
+*
+!pod/
+!pod/bootstrap.sh
+!pod/Caddyfile
+!pod/requirements.txt
+!pod/sidecar.py
+!pod/storage.py
+!pod/model_download.py
+!presets/
+!presets/profiles/
+!presets/profiles/*.json

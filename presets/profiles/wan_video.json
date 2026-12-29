@@ -1,0 +1,17 @@
+{
+  "description": "Wan 2.1 1.3B T2V split weights. Edit filenames for your variant.",
+  "models": [
+    {
+      "path": "diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors",
+      "optional": false
+    },
+    {
+      "path": "text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+      "optional": false
+    },
+    {
+      "path": "vae/wan_2.1_vae.safetensors",
+      "optional": false
+    }
+  ]
+}
