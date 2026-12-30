@@ -20,7 +20,13 @@ class JobError(Exception):
 
 
 def safe_parts(relative):
-    if not isinstance(relative, str) or len(relative.encode()) > 700:
+    if not isinstance(relative, str):
+        raise JobError("Invalid relative path.")
+    try:
+        length = len(relative.encode())
+    except UnicodeEncodeError as error:
+        raise JobError("Invalid relative path.") from error
+    if length > 700:
         raise JobError("Invalid relative path.")
     parts = relative.split("/")
     if any(part in {".", ".."} or not KEY_PART.fullmatch(part) for part in parts):
@@ -109,29 +115,56 @@ def signature(path):
     return [info.st_size, info.st_mtime_ns, info.st_ino]
 
 
-def sync_profile(name, bundled_profiles):
-    if not SLUG.fullmatch(name):
+def model_path(relative):
+    if len(safe_parts(relative)) < 2:
+        raise JobError("Model path must start with a category.")
+    safe_parts(f"models/{relative}")
+    return safe_path(COMFY_DIR / "models", relative)
+
+
+def load_profile(name, bundled_profiles):
+    if not isinstance(name, str) or not SLUG.fullmatch(name):
         raise JobError("Invalid ComfyUI profile name.")
-    profile_path = STATE_DIR / "profile.json"
-    if not copy_from_r2(f"profiles/{name}.json", profile_path, optional=True):
-        profile_path = bundled_profiles / f"{name}.json"
-        if not profile_path.is_file():
-            raise JobError("Profile was not found in R2 or the image.")
-    profile = json_file(profile_path)
+    with tempfile.TemporaryDirectory(dir=STATE_DIR) as directory:
+        profile_path = Path(directory) / "profile.json"
+        if not copy_from_r2(f"profiles/{name}.json", profile_path, optional=True):
+            profile_path = bundled_profiles / f"{name}.json"
+            if not profile_path.is_file():
+                raise JobError("Profile was not found in R2 or the image.")
+        try:
+            profile = json_file(profile_path)
+        except (ValueError, RecursionError) as error:
+            raise JobError("Profile must contain valid JSON.") from error
     models = profile.get("models") if isinstance(profile, dict) else None
     if not isinstance(models, list) or len(models) > 500:
         raise JobError("Profile models must be an array of up to 500 entries.")
-    baseline = {}
+    entries = {}
     for model in models:
         if not isinstance(model, dict) or not isinstance(model.get("optional", False), bool):
             raise JobError("Invalid model entry in profile.")
         relative = model.get("path")
-        if len(safe_parts(relative)) < 2:
-            raise JobError("Model path must start with a category.")
-        local = safe_path(COMFY_DIR / "models", relative)
-        remote = f"models/{relative}"
-        if not copy_from_r2(remote, local, optional=model.get("optional", False)):
+        model_path(relative)
+        entries[relative] = entries.get(relative, True) and model.get("optional", False)
+    return entries
+
+
+def pull_model(relative, *, optional=False):
+    local = model_path(relative)
+    local.parent.mkdir(parents=True, exist_ok=True)
+    # Publish the complete model atomically so ComfyUI can keep using the old file during a pull.
+    with tempfile.TemporaryDirectory(dir=local.parent, prefix=".bridge-") as directory:
+        temporary = Path(directory) / "model.part"
+        if not copy_from_r2(f"models/{relative}", temporary, optional=optional):
             print(f"Skipping absent optional model {relative}", flush=True)
-            continue
-        baseline[remote] = signature(local)
+            return None
+        temporary.replace(local)
+    return local
+
+
+def sync_profile(name, bundled_profiles):
+    baseline = {}
+    for relative, optional in load_profile(name, bundled_profiles).items():
+        local = pull_model(relative, optional=optional)
+        if local is not None:
+            baseline[f"models/{relative}"] = signature(local)
     write_json(STATE_DIR / "sync_baseline.json", baseline)

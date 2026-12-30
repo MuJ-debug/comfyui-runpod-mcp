@@ -54,6 +54,7 @@ class PodRuntimeTests(unittest.TestCase):
         self.enterContext(patch.multiple(
             sidecar, COMFY_DIR=self.comfy_dir, STATE_DIR=root, BOOTSTRAP_STATE=self.boot_file,
         ))
+        self.enterContext(patch.multiple(storage, COMFY_DIR=self.comfy_dir, STATE_DIR=root))
         self.now = 0
         self.runtime = sidecar.Runtime(idle_seconds=10, boot_seconds=60, clock=lambda: self.now)
         self.addCleanup(self.runtime.executor.shutdown)
@@ -99,7 +100,7 @@ class PodRuntimeTests(unittest.TestCase):
         self.assertEqual(headers["Cache-Control"], "no-store")
         for method, path in (
             ("GET", "/health"), ("GET", f"/jobs/{PROMPT_ID}"), ("POST", "/jobs"),
-            ("POST", "/models/download"), ("POST", "/sync-to-r2"),
+            ("POST", "/models/download"), ("POST", "/models/pull"), ("POST", "/sync-to-r2"), ("POST", "/keepalive"),
         ):
             for authorization in (None, "Basic test", "Bearer wrong"):
                 with self.subTest(method=method, path=path, authorization=authorization):
@@ -188,6 +189,181 @@ class PodRuntimeTests(unittest.TestCase):
                     self.assertEqual(status, 400)
                     self.assertIn("error", data)
             submit.assert_not_called()
+
+    def test_model_pull_rejects_bad_requests_and_unsafe_paths_before_queueing(self):
+        self.assertEqual(self.authed("POST", "/models/pull", body={"paths": ["vae/file.bin"]})[0], 503)
+        storage.write_json(self.boot_file, {"status": "starting_comfyui"})
+        models = self.comfy_dir / "models"
+        models.mkdir(parents=True)
+        (models / "link").symlink_to(models, target_is_directory=True)
+        with patch.object(self.runtime, "submit") as submit:
+            for body in ({}, {"profile": "../bad"}, {"profile": None}, {"paths": None}, {"paths": []},
+                         {"paths": ["vae/file.bin"] * 51}, {"paths": [123]}, {"paths": ["a/" + "x" * 500]},
+                         {"paths": ["vae/../file.bin"]}, {"paths": ["/vae/file.bin"]}, {"paths": ["standalone.bin"]},
+                         {"paths": ["vae/" + "x" * 241]}, {"paths": ["link/file.bin"]}, {"paths": ["vae/\ud800"]}):
+                with self.subTest(body=body):
+                    self.assertEqual(self.authed("POST", "/models/pull", body=body)[0], 400)
+            submit.assert_not_called()
+
+    def test_model_pull_merges_profile_and_paths_and_updates_persisted_sync_baseline(self):
+        storage.write_json(self.boot_file, {"status": "starting_comfyui"})
+        prior = self.comfy_dir / "models" / "loras" / "prior.bin"
+        prior.parent.mkdir(parents=True)
+        prior.write_bytes(b"prior")
+        self.runtime.remember_upload("models/loras/prior.bin", prior)
+        overlap = "checkpoints/nested/model.bin"
+        local = self.comfy_dir / "models" / overlap
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"old model")
+        pulled = []
+        uploaded = {}
+
+        def copy_from_r2(key, destination, *, optional=False):
+            pulled.append((key, optional))
+            if key == "profiles/hot.json":
+                storage.write_json(destination, {"models": [
+                    {"path": overlap, "optional": True}, {"path": "vae/missing.bin", "optional": True},
+                ]})
+                return True
+            if key == "models/vae/missing.bin":
+                return False
+            if key == f"models/{overlap}":
+                self.assertEqual(local.read_bytes(), b"old model")
+            destination.write_bytes(b"downloaded model")
+            return True
+
+        def capture_upload(source, key, _content_type):
+            uploaded[key] = source.read_bytes()
+
+        with (
+            patch.object(storage, "copy_from_r2", side_effect=copy_from_r2),
+            patch.object(sidecar, "comfy", return_value={"queue_running": [], "queue_pending": []}),
+            patch.object(sidecar, "upload", side_effect=capture_upload),
+            patch("builtins.print"),
+        ):
+            status, _, job = self.authed("POST", "/models/pull", body={
+                "profile": "hot", "paths": [overlap, "loras/new.bin", overlap],
+            })
+            self.assertEqual(status, 202)
+            self.assertEqual(job["status"], "queued")
+            self.assertRegex(job["job_id"], sidecar.JOB_ID)
+            self.runtime.executor.shutdown(wait=True)
+            status, _, result = self.authed("GET", f"/jobs/{job['job_id']}")
+            self.assertEqual(status, 200)
+            with patch.object(self.runtime, "update"):
+                self.assertEqual(sidecar.sync_assets(self.runtime, "sync", {}), {"synced_objects": 0})
+
+        self.assertEqual(result, {
+            "kind": "model_pull", "job_id": job["job_id"], "status": "completed", "pulled_models": 2,
+        })
+        self.assertEqual(list(uploaded), [f"jobs/{job['job_id']}.json"])
+        self.assertEqual(json.loads(next(iter(uploaded.values()))), result)
+        self.assertEqual(pulled, [
+            ("profiles/hot.json", True), (f"models/{overlap}", False),
+            ("models/vae/missing.bin", True), ("models/loras/new.bin", False),
+        ])
+        self.assertEqual(local.read_bytes(), b"downloaded model")
+        self.assertEqual(list(local.parent.iterdir()), [local])
+        self.assertEqual(storage.json_file(self.boot_file.parent / "sync_baseline.json"), {
+            "models/loras/prior.bin": storage.signature(prior),
+            f"models/{overlap}": storage.signature(local),
+            "models/loras/new.bin": storage.signature(self.comfy_dir / "models" / "loras" / "new.bin"),
+        })
+
+    def test_model_pull_uses_bundled_fallback_and_rejects_invalid_profile_contents(self):
+        bundled = self.boot_file.parent / "profiles"
+        storage.write_json(bundled / "custom.json", {"models": [{"path": "vae/../../outside.bin"}]})
+        storage.write_json(self.boot_file, {"status": "starting_comfyui"})
+        with (
+            patch.object(sidecar, "BUNDLED_PROFILES", bundled),
+            patch.object(sidecar, "comfy", return_value={"queue_running": [], "queue_pending": []}),
+            patch.object(sidecar, "upload"),
+            patch.object(storage, "copy_from_r2", return_value=False) as copy,
+        ):
+            status, _, job = self.authed("POST", "/models/pull", body={"profile": "custom"})
+            self.assertEqual(status, 202)
+            self.runtime.executor.shutdown(wait=True)
+        self.assertEqual(self.runtime.lookup(job["job_id"])["status"], "failed")
+        self.assertIn("Invalid relative path", self.runtime.lookup(job["job_id"])["error"])
+        copy.assert_called_once()
+        self.assertEqual(copy.call_args.args[0], "profiles/custom.json")
+
+    def test_failed_model_pull_keeps_the_existing_model_and_baseline(self):
+        relative = "vae/existing.bin"
+        local = self.comfy_dir / "models" / relative
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"existing model")
+        key = f"models/{relative}"
+        self.runtime.remember_upload(key, local)
+        baseline = self.runtime.baseline.copy()
+
+        def copy_from_r2(_key, destination, **_kwargs):
+            destination.write_bytes(b"partial model")
+            raise storage.JobError("R2 transfer failed.")
+
+        with patch.object(storage, "copy_from_r2", side_effect=copy_from_r2):
+            with self.assertRaisesRegex(storage.JobError, "R2 transfer failed"):
+                sidecar.pull_models(self.runtime, "pull", {"paths": [relative]})
+        self.assertEqual(local.read_bytes(), b"existing model")
+        self.assertEqual(list(local.parent.iterdir()), [local])
+        self.assertEqual(self.runtime.baseline, baseline)
+
+    def test_startup_sync_uses_the_bundled_profile_when_r2_has_no_override(self):
+        bundled = self.boot_file.parent / "profiles"
+        storage.write_json(bundled / "custom.json", {"models": [{"path": "vae/model.bin"}]})
+
+        def copy_from_r2(key, destination, *, optional=False):
+            if key == "profiles/custom.json" and optional:
+                return False
+            self.assertEqual(key, "models/vae/model.bin")
+            self.assertFalse(optional)
+            destination.write_bytes(b"bundled profile model")
+            return True
+
+        with patch.object(storage, "copy_from_r2", side_effect=copy_from_r2):
+            storage.sync_profile("custom", bundled)
+        local = self.comfy_dir / "models" / "vae" / "model.bin"
+        self.assertEqual(local.read_bytes(), b"bundled profile model")
+        self.assertEqual(self.runtime.baseline, {"models/vae/model.bin": storage.signature(local)})
+
+    def test_keepalive_resets_activity_and_changes_the_watchdog_timeout(self):
+        self.runtime.idle_seconds = 900
+        storage.write_json(self.boot_file, {"status": "starting_comfyui"})
+        queue = {"queue_running": [], "queue_pending": []}
+        terminate = MagicMock()
+        with patch.object(sidecar, "comfy", return_value=queue):
+            self.runtime.watchdog_tick(terminate)
+            self.now = 899
+            self.assertEqual(self.runtime.health()["idle_shutdown_seconds"], 1)
+            status, _, data = self.authed("POST", "/keepalive", body={})
+            self.assertEqual((status, data), (200, {"ok": True, "idle_timeout_minutes": 15, "idle_shutdown_seconds": 900}))
+            self.assertEqual(self.runtime.last_activity, 899)
+            self.now = 900
+            self.runtime.watchdog_tick(terminate)
+            terminate.assert_not_called()
+            status, _, data = self.authed("POST", "/keepalive", body={"idle_timeout_minutes": 2})
+            self.assertEqual((status, data), (200, {"ok": True, "idle_timeout_minutes": 2, "idle_shutdown_seconds": 120}))
+            self.assertEqual(self.runtime.idle_seconds, 120)
+            self.assertEqual(self.runtime.health()["idle_shutdown_seconds"], 120)
+            self.now = 1019
+            self.runtime.watchdog_tick(terminate)
+            terminate.assert_not_called()
+            self.now = 1020
+            self.runtime.watchdog_tick(terminate)
+            terminate.assert_called_once()
+
+    def test_keepalive_rejects_invalid_timeouts_and_terminating_or_terminated_pods(self):
+        self.now = 5
+        for value in (True, False, None, 0, 1441, 1.5, "15"):
+            with self.subTest(value=value):
+                self.assertEqual(self.authed("POST", "/keepalive", body={"idle_timeout_minutes": value})[0], 400)
+        for flag in ("terminating", "terminated"):
+            with self.subTest(flag=flag), patch.object(self.runtime, flag, True):
+                status, _, data = self.authed("POST", "/keepalive", body={"idle_timeout_minutes": 1})
+                self.assertEqual(status, 503)
+                self.assertIn("termination is in progress", data["error"])
+        self.assertEqual(self.runtime.last_activity, 0)
+        self.assertEqual(self.runtime.idle_seconds, 10)
 
     def test_idle_watchdog_defers_while_busy_then_deletes_pod_once(self):
         storage.write_json(self.boot_file, {"status": "starting_comfyui"})

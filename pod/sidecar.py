@@ -21,9 +21,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from model_download import download, parse_url
 from storage import (
     BOOTSTRAP_STATE, COMFY_DIR, MODEL_FILENAME, SLUG, STATE_DIR, JobError,
-    json_file, safe_parts, safe_path, signature, upload, write_json,
+    json_file, load_profile, model_path, pull_model, safe_parts, safe_path, signature, upload, write_json,
 )
 
+BUNDLED_PROFILES = Path(__file__).resolve().parent / "profiles"
 MAX_REQUEST = 288 * 1024
 MAX_COMFY_METADATA = 2 * 1024 * 1024
 MAX_ACTIVE_JOBS = 4
@@ -184,6 +185,19 @@ def download_model(runtime, job_id, body):
     return {"model_key": key}
 
 
+def pull_models(runtime, _job_id, body):
+    with runtime.storage_lock:
+        entries = load_profile(body["profile"], BUNDLED_PROFILES) if "profile" in body else {}
+        entries.update(dict.fromkeys(body.get("paths", []), False))
+        count = 0
+        for relative, optional in entries.items():
+            local = pull_model(relative, optional=optional)
+            if local is not None:
+                runtime.remember_upload(f"models/{relative}", local)
+                count += 1
+    return {"pulled_models": count}
+
+
 def sync_assets(runtime, job_id, _body):
     runtime.update(job_id, status="uploading")
     count = 0
@@ -341,6 +355,16 @@ class Runtime:
                 data["bootstrap_error"] = error
             return data
 
+    def keep_alive(self, idle_timeout_minutes=None):
+        with self.lock:
+            if self.terminating or self.terminated:
+                raise RequestError(503, "Pod idle termination is in progress.")
+            self.last_activity = self.clock()
+            if idle_timeout_minutes is not None:
+                self.idle_seconds = 60 * idle_timeout_minutes
+            return {"ok": True, "idle_timeout_minutes": self.idle_seconds // 60,
+                    "idle_shutdown_seconds": self.idle_seconds}
+
     def watchdog_tick(self, terminate=terminate_pod):
         phase, depth, _error = self.inspect()
         with self.lock:
@@ -445,6 +469,12 @@ class Handler(BaseHTTPRequestHandler):
         runtime = self.server.runtime
         try:
             body = self.read_body()
+            if self.path == "/keepalive":
+                minutes = body.get("idle_timeout_minutes")
+                if "idle_timeout_minutes" in body and (type(minutes) is not int or not 1 <= minutes <= 1440):
+                    raise RequestError(400, "idle_timeout_minutes must be an integer from 1 to 1440.")
+                self.reply(200, runtime.keep_alive(minutes))
+                return
             phase, _depth, _error = runtime.inspect()
             if self.path == "/jobs":
                 if phase != "ready":
@@ -467,6 +497,22 @@ class Handler(BaseHTTPRequestHandler):
                 if checksum is not None and (not isinstance(checksum, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", checksum)):
                     raise RequestError(400, "Invalid SHA-256 checksum.")
                 job = runtime.submit("model_download", download_model, body)
+            elif self.path == "/models/pull":
+                if phase not in {"starting_comfyui", "ready"}:
+                    raise RequestError(503, "Wait for the initial profile sync to finish.")
+                if "profile" not in body and "paths" not in body:
+                    raise RequestError(400, "Provide a profile or paths to pull.")
+                profile = body.get("profile")
+                if "profile" in body and (not isinstance(profile, str) or not SLUG.fullmatch(profile)):
+                    raise RequestError(400, "Invalid ComfyUI profile name.")
+                paths = body.get("paths", [])
+                if "paths" in body and (not isinstance(paths, list) or not 1 <= len(paths) <= 50):
+                    raise RequestError(400, "Provide between 1 and 50 model paths.")
+                for relative in paths:
+                    if not isinstance(relative, str) or not 3 <= len(relative) <= 500:
+                        raise RequestError(400, "Each model path must be 3 to 500 characters.")
+                    model_path(relative)
+                job = runtime.submit("model_pull", pull_models, body)
             elif self.path == "/sync-to-r2":
                 if phase not in {"starting_comfyui", "ready"}:
                     raise RequestError(503, "Wait for the initial profile sync to finish.")

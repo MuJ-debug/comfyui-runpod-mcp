@@ -1,7 +1,7 @@
 import { z } from "zod";
 import type { Env } from "./config";
-import { Lifecycle, PodBridgeError, slug, startInput } from "./lifecycle";
-import { makePresigner, readJson } from "./r2";
+import { keepAliveInput, Lifecycle, PodBridgeError, slug, startInput } from "./lifecycle";
+import { makePresigner, MAX_WORKFLOW_BYTES, putJson, readJson } from "./r2";
 import { parameterShape, patchWorkflow } from "./workflow";
 import sdxl from "../presets/workflows/sdxl_txt2img.json";
 import photoSdxl from "../presets/workflows/photo_sdxl.json";
@@ -21,7 +21,7 @@ const workflows: Record<string, { description: string }> = {
   sdxl_txt2img: sdxl, photo_sdxl: photoSdxl, photo_chroma: photoChroma, photo_zimage: photoZimage,
   flux_txt2img: flux, wan_txt2video: wan,
 };
-const profiles = {
+const profiles: Record<string, { description: string }> = {
   default: defaultProfile, sdxl_illustrious: illustrious, photo_sdxl: photoSdxlProfile,
   photo_chroma: photoChromaProfile, photo_zimage: photoZimageProfile, flux_dev: fluxProfile, wan_video: wanProfile,
 };
@@ -31,6 +31,26 @@ const listInput = z.object({
   assets: z.enum(["models", "outputs"]).optional(), asset_cursor: cursor,
   limit: z.number().int().min(1).max(100).default(50),
 });
+const presetInput = z.object({ kind: z.enum(["workflow", "profile"]), name: slug });
+const overwrite = z.boolean().default(true);
+const saveWorkflowInput = z.object({ name: slug, workflow_json: z.unknown(), overwrite });
+const encoder = new TextEncoder();
+function isModelPath(path: string) {
+  const parts = path.split("/");
+  // Match Pod storage limits, including the R2 key prefix and Unicode code point lengths.
+  return parts.length >= 2 && encoder.encode(`models/${path}`).length <= 700 && parts.every((part) =>
+    part.length > 0 && [...part].length <= 240 && part !== "." && part !== ".." &&
+    !/[\x00-\x1f\x7f\\\uD800-\uDFFF]/u.test(part));
+}
+const invalidModelPath = "Model path must be a safe relative category/subpath.";
+const modelPath = z.string().refine(isModelPath, invalidModelPath);
+const modelEntry = { path: modelPath, optional: z.boolean().default(false) };
+const saveProfileInput = z.object({
+  name: slug, description: z.string().max(500).optional(), models: z.array(z.object(modelEntry)).max(200), overwrite,
+});
+const storedProfile = z.looseObject({ models: z.array(z.looseObject(modelEntry)).max(500) });
+const maxProfileBytes = 512 * 1024;
+const statusInput = z.object({ keep_alive: z.boolean().default(false) });
 const submitInput = z.object({ workflow: slug.optional(), workflow_json: z.unknown().optional(), ...parameterShape });
 const jobId = z.uuidv4();
 const resultInput = z.object({
@@ -43,7 +63,14 @@ const downloadInput = z.object({
   filename: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_. -]{0,199}$/),
   auth_token: z.string().regex(/^[!-~]{1,2048}$/).optional(),
   sha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),
+  add_to_profile: slug.optional(),
+  optional: z.boolean().default(false),
 });
+const pullInput = z.object({
+  profile: slug.optional(),
+  paths: z.array(z.string().min(3).max(500).refine(isModelPath, invalidModelPath))
+    .min(1).max(50).optional(),
+}).refine(({ profile, paths }) => profile !== undefined || paths !== undefined, "Provide a profile or paths to pull.");
 const accepted = z.object({ job_id: jobId, status: z.literal("queued") });
 const output = z.object({
   key: z.string(),
@@ -55,15 +82,60 @@ const output = z.object({
 const jobSchema = z.object({
   job_id: jobId,
   status: z.enum(["queued", "running", "uploading", "completed", "failed"]),
-  kind: z.enum(["generation", "model_download", "sync"]),
+  kind: z.enum(["generation", "model_download", "model_pull", "sync"]),
   prompt_id: z.string().optional(),
   error: z.string().optional(),
   model_key: z.string().optional(),
+  pulled_models: z.number().int().nonnegative().optional(),
   synced_objects: z.number().int().nonnegative().optional(),
   outputs: z.array(output).max(500).optional(),
 });
 
 interface ToolContext { env: Env; lifecycle: Lifecycle }
+
+async function getPreset({ env }: ToolContext, { kind, name }: z.infer<typeof presetInput>) {
+  const key = `${kind}s/${name}.json`;
+  const object = await readJson(env.R2_BUCKET, key, kind === "profile" ? maxProfileBytes : MAX_WORKFLOW_BYTES);
+  if (object) return { kind, name, key, source: "r2" as const, content: object.value };
+  const bundled = kind === "workflow" ? workflows : profiles;
+  if (Object.hasOwn(bundled, name)) {
+    return { kind, name, key, source: "bundled" as const, content: bundled[name] };
+  }
+  throw new Error(`${kind === "workflow" ? "Workflow" : "Profile"} "${name}" was not found in R2 or bundled presets (404).`);
+}
+
+function parseWorkflowJson(source: unknown) {
+  if (typeof source !== "string") return source;
+  try { return JSON.parse(source) as unknown; }
+  catch { throw new Error("workflow_json must contain valid JSON."); }
+}
+
+async function savePreset({ env, lifecycle }: ToolContext, key: string, content: unknown, overwrite: boolean) {
+  const condition = overwrite ? undefined : new Headers({ "If-None-Match": "*" });
+  if (!await putJson(env.R2_BUCKET, key, content, condition)) {
+    throw new Error(`R2 preset already exists (409): ${key}. Set overwrite to true to replace it.`);
+  }
+  return { key, saved: true as const, keep_alive_applied: await lifecycle.tryKeepAlive() };
+}
+
+async function saveWorkflow(context: ToolContext, input: z.infer<typeof saveWorkflowInput>) {
+  const { name, workflow_json, overwrite } = input;
+  if (typeof workflow_json === "string" && encoder.encode(workflow_json).length > MAX_WORKFLOW_BYTES) {
+    throw new Error("Workflow exceeds 256 KiB.");
+  }
+  const content = parseWorkflowJson(workflow_json);
+  if (encoder.encode(JSON.stringify(content)).length > MAX_WORKFLOW_BYTES) {
+    throw new Error("Workflow exceeds 256 KiB.");
+  }
+  patchWorkflow(content, {});
+  return { name, ...await savePreset(context, `workflows/${name}.json`, content, overwrite) };
+}
+
+async function saveProfile(context: ToolContext, input: z.infer<typeof saveProfileInput>) {
+  const { name, description, models, overwrite } = input;
+  const saved = await savePreset(context, `profiles/${name}.json`, { description, models }, overwrite);
+  return { name, ...saved, model_count: models.length };
+}
 
 async function list({ env }: ToolContext, input: z.infer<typeof listInput>) {
   const listPage = (prefix: string, cursor?: string) => env.R2_BUCKET.list({ prefix, cursor, limit: input.limit });
@@ -109,11 +181,48 @@ async function submit(context: ToolContext, input: z.infer<typeof submitInput>) 
     const record = await readJson(context.env.R2_BUCKET, `workflows/${workflow}.json`);
     if (!record && !Object.hasOwn(workflows, workflow)) throw new Error(`Workflow "${workflow}" was not found.`);
     source = record ? record.value : workflows[workflow];
-  } else if (typeof source === "string") {
-    try { source = JSON.parse(source); }
-    catch { throw new Error("workflow_json must contain valid JSON."); }
+  } else {
+    source = parseWorkflowJson(source);
   }
   return enqueue(context, "/jobs", { workflow: patchWorkflow(source, params) });
+}
+
+async function addModelToProfile(env: Env, name: string, path: string, optional: boolean) {
+  const key = `profiles/${name}.json`;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const current = await readJson(env.R2_BUCKET, key, maxProfileBytes);
+    const source = current ? current.value : Object.hasOwn(profiles, name)
+      ? profiles[name] : { models: [] };
+    const profile = storedProfile.parse(source);
+    const index = profile.models.findIndex((model) => model.path === path);
+    const models = profile.models.filter((model, i) => model.path !== path || i === index);
+    if (index === -1) {
+      if (models.length === 500) throw new Error("Profile models must be an array of up to 500 entries.");
+      models.push({ path, optional });
+    } else {
+      models[index] = { ...models[index], path, optional };
+    }
+    const updated = { ...profile, models };
+    if (encoder.encode(JSON.stringify(updated)).length > maxProfileBytes) throw new Error("Profile exceeds 512 KiB.");
+    const condition = new Headers(current ? { "If-Match": `"${current.etag}"` } : { "If-None-Match": "*" });
+    if (await putJson(env.R2_BUCKET, key, updated, condition)) return;
+  }
+  throw new Error("Profile changed concurrently. Retry the profile update.");
+}
+
+async function downloadModel(context: ToolContext, input: z.infer<typeof downloadInput>) {
+  const { add_to_profile, optional, ...download } = input;
+  const job = await enqueue(context, "/models/download", download);
+  if (add_to_profile) {
+    try {
+      await addModelToProfile(context.env, add_to_profile, `${download.category}/${download.filename}`, optional);
+    } catch (error) {
+      const reason = error instanceof z.ZodError ? "Invalid profile JSON structure." :
+        error instanceof Error ? error.message : "R2 update failed.";
+      throw new Error(`Download job ${job.job_id} was queued, but profile "${add_to_profile}" could not be updated. ${reason}`);
+    }
+  }
+  return job;
 }
 
 async function result({ env, lifecycle }: ToolContext, input: z.infer<typeof resultInput>) {
@@ -158,33 +267,53 @@ export const tools = {
     schema: listInput, description: "List workflow templates and model profiles. Optionally list R2 models or outputs with an asset cursor.",
     handle: list,
   },
+  get_preset: {
+    schema: presetInput, description: "Read a workflow or model profile JSON document from R2, with bundled fallback.",
+    handle: getPreset,
+  },
+  save_workflow: {
+    schema: saveWorkflowInput, description: "Validate and save an API-format ComfyUI workflow or manifest to R2. Works with the Pod stopped.",
+    handle: saveWorkflow,
+  },
+  save_profile: {
+    schema: saveProfileInput, description: "Save a model profile to R2. Works with the Pod stopped. Model paths are relative to models/.",
+    handle: saveProfile,
+  },
   start_comfyui: {
     schema: startInput, description: "Provision a Secure Cloud GPU pod globally. Returns before ComfyUI starts. force_new terminates and replaces the current pod.",
     handle: (context: ToolContext, input: z.infer<typeof startInput>) => context.lifecycle.start(input),
   },
   get_status: {
-    schema: z.object({}), description: "Check RunPod status, ComfyUI readiness, queue depth and the idle shutdown countdown.",
-    handle: (context: ToolContext) => context.lifecycle.status(),
+    schema: statusInput, description: "Check RunPod status, ComfyUI readiness, queue depth and the idle countdown. Set keep_alive to reset the countdown during an interactive session.",
+    handle: (context: ToolContext, input: z.infer<typeof statusInput>) => context.lifecycle.status(input.keep_alive),
+  },
+  keep_alive: {
+    schema: keepAliveInput, description: "Reset the active Pod's idle countdown and optionally set a new timeout in minutes.",
+    handle: (context: ToolContext, input: z.infer<typeof keepAliveInput>) => context.lifecycle.keepAlive(input),
   },
   submit_generation: {
     schema: submitInput, description: "Queue a ComfyUI API workflow from a named template or raw workflow_json. Poll the returned job ID.",
     handle: submit,
   },
   get_generation_result: {
-    schema: resultInput, description: "Poll a generation, model download or sync job. Completed media has direct 24-hour R2 URLs and optional thumbnails. Use next_offset to page.",
+    schema: resultInput, description: "Poll a generation, model download, model pull or sync job. Completed media has direct 24-hour R2 URLs and optional thumbnails. Use next_offset to page.",
     handle: result,
   },
   download_model_to_r2: {
-    schema: downloadInput, description: "Queue a public HTTPS model download to the pod and R2. Supports a Bearer auth token and optional SHA-256. Poll the returned job ID.",
-    handle: (context: ToolContext, input: z.infer<typeof downloadInput>) => enqueue(context, "/models/download", input),
+    schema: downloadInput, description: "R2 is passive object storage. The active RunPod Pod uses its gigabit connection to download a public HTTPS model and upload it directly to R2. Optionally register it with add_to_profile. Supports Bearer auth and SHA-256. Poll the returned job ID.",
+    handle: downloadModel,
+  },
+  pull_from_r2: {
+    schema: pullInput, description: "Queue copying existing R2 models onto the active Pod without restarting it. Provide a profile, paths relative to models/, or both. Poll the returned job ID.",
+    handle: (context: ToolContext, input: z.infer<typeof pullInput>) => enqueue(context, "/models/pull", input),
   },
   sync_to_r2: {
     schema: z.object({}), description: "Queue upload of local models and saved workflows to R2. Poll the returned job ID.",
     handle: (context: ToolContext) => enqueue(context, "/sync-to-r2", {}),
   },
   open_webui_url: {
-    schema: z.object({}), description: "Get the authenticated ComfyUI WebUI URL and readiness status.",
-    handle: (context: ToolContext) => context.lifecycle.status(),
+    schema: z.object({}), description: "Get the authenticated ComfyUI WebUI URL and readiness status, and reset the idle countdown if possible.",
+    handle: (context: ToolContext) => context.lifecycle.status(true),
   },
   stop_comfyui: {
     schema: z.object({}), description: "Terminate the current pod and stop pod billing. Already uploaded R2 outputs remain available.",

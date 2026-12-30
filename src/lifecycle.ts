@@ -16,10 +16,12 @@ export type ActivePod = z.infer<typeof activeSchema>;
 
 export const slug = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/);
 const gpuList = z.array(z.string().trim().min(1).max(100)).min(1).max(8);
+const idleMinutes = z.number().int().min(1).max(1440);
+export const keepAliveInput = z.object({ idle_timeout_minutes: idleMinutes.optional() });
 export const startInput = z.object({
   profile: slug.default("default"),
   gpu_preference: z.union([z.string().trim().min(1).max(100), gpuList]).optional(),
-  idle_timeout_minutes: z.number().int().min(1).max(1440).optional(),
+  ...keepAliveInput.shape,
   container_disk_gb: z.number().int().min(20).max(2000).default(100),
   force_new: z.boolean().default(false),
 });
@@ -31,6 +33,11 @@ const healthSchema = z.object({
   idle_shutdown_seconds: z.number().int().nonnegative().nullable(),
   active_jobs: z.number().int().nonnegative(),
   bootstrap_error: z.string().optional(),
+});
+const keepAliveResponse = z.object({
+  ok: z.literal(true),
+  idle_timeout_minutes: idleMinutes,
+  idle_shutdown_seconds: z.number().int().nonnegative(),
 });
 
 function summary(active: ActivePod) {
@@ -125,7 +132,29 @@ export class Lifecycle {
     return response.json();
   }
 
-  async status() {
+  private async resetIdle(pod: ActivePod, input: z.infer<typeof keepAliveInput>) {
+    return keepAliveResponse.parse(await this.bridge(pod, "/keepalive", input));
+  }
+
+  async keepAlive(input: z.infer<typeof keepAliveInput> = {}) {
+    const active = await this.active();
+    if (!active) throw new Error("Start ComfyUI before resetting the idle timer.");
+    const { idle_timeout_minutes, idle_shutdown_seconds } = await this.resetIdle(active.pod, input);
+    return { pod_id: active.pod.pod_id, status: "ok" as const, idle_timeout_minutes, idle_shutdown_seconds };
+  }
+
+  async tryKeepAlive(pod?: ActivePod): Promise<boolean> {
+    try {
+      pod ??= (await this.active())?.pod;
+      if (!pod) return false;
+      await this.resetIdle(pod, {});
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async status(keepAlive = false) {
     const active = await this.active();
     if (!active) {
       const record = await readJson(this.env.R2_BUCKET, LEASE_KEY, 4096);
@@ -151,9 +180,16 @@ export class Lifecycle {
       }
     }
     if (podStopped(runpod_status)) return { ...base, status: "stopped" };
+    if (keepAlive) await this.tryKeepAlive(active.pod);
     try {
       const health = healthSchema.parse(await this.bridge(active.pod, "/health"));
-      return { ...base, ...health };
+      const seconds = health.idle_shutdown_seconds;
+      return {
+        ...base, ...health,
+        ...(seconds !== null && seconds <= 300 && {
+          idle_warning: `Pod will auto-terminate in ${seconds}s. Call keep_alive to reset or extend the idle timer.`,
+        }),
+      };
     } catch (error) {
       if (error instanceof PodBridgeError && [401, 403].includes(error.status)) throw error;
       return { ...base, status: "booting", sidecar_reachable: false };

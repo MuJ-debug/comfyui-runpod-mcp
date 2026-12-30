@@ -65,19 +65,26 @@ Pod 端口说明：
 
 ## 3. MCP 工具一览表
 
-所有工具在 `/mcp` 上以 **Streamable HTTP** 提供。除 `list_workflows` 外，涉及任务提交和 Pod 状态的操作通常需要先通过 `start_comfyui` 启动 Pod。
+所有工具在 `/mcp` 上以 **Streamable HTTP** 提供。即使 Pod 已停止，也可以列出、读取和保存 R2 预设。提交任务前先通过 `start_comfyui` 启动 Pod。
 
 | 工具名 | 用途 | 主要参数 |
 |---|---|---|
 | `list_workflows` | 列出 R2 中的工作流模板、模型 profile；可选列出 R2 中的模型或成品对象。 | `workflow_cursor`、`profile_cursor`、`asset_cursor`：分页游标（1–8192 字符，可选）；<br>`assets`：`"models"` 或 `"outputs"`（可选）；<br>`limit`：每页数量 1–100，默认 `50` |
+| `get_preset` | 读取预设的完整 `content`。优先读取 R2，缺失时读取内置预设。响应包含 `key` 和 `source`。 | `kind`（`"workflow"` 或 `"profile"`）、`name` |
+| `save_workflow` | 校验并保存 API 工作流图或包装格式到 R2（上限 256 KiB）。 | `name`、`workflow_json`（对象或 JSON 字符串）、`overwrite`（默认 `true`） |
+| `save_profile` | 保存模型 profile 到 R2，返回 `model_count`。 | `name`、`description`（可选，最多 500 字符）、`models`（最多 200 项，每项包含 `path` 和 `optional`，后者默认 `false`）、`overwrite`（默认 `true`） |
 | `start_comfyui` | 在 RunPod Secure Cloud 按 GPU 优先级创建或复用当前 Pod；**立即返回**，不等待 ComfyUI 就绪。 | `profile`：profile 名（默认 `"default"`）；<br>`gpu_preference`：单个 GPU 名称字符串，或 1–8 个 GPU 名称的数组（可选，覆盖默认顺序）；<br>`idle_timeout_minutes`：1–1440（可选，默认取 Worker 的 `IDLE_TIMEOUT_MINUTES` / 15）；<br>`container_disk_gb`：20–2000，默认 `100`；<br>`force_new`：布尔值，默认 `false`（为 `true` 时终止并替换当前 Pod） |
-| `get_status` | 查看 RunPod 状态、ComfyUI 就绪阶段、队列深度、活跃任务数和闲置销毁倒计时。 | 无参数 |
+| `get_status` | 查看 RunPod 状态、ComfyUI 就绪阶段、队列深度、活跃任务数和闲置销毁倒计时。 | `keep_alive`（默认 `false`，交互时可传 `true` 重置倒计时） |
+| `keep_alive` | 重置当前 Pod 的闲置倒计时，返回 `status: "ok"`、当前超时分钟数和剩余秒数。 | `idle_timeout_minutes`（可选，整数 1–1440） |
 | `submit_generation` | 提交一个 ComfyUI 生成任务；返回 `{ job_id, status: "queued" }`，之后轮询 `get_generation_result`。 | `workflow`（模板名）或 `workflow_json`（API 格式工作流图、包装格式对象，或其 JSON 字符串）：**必须且只能提供一个**；<br>核心参数：`prompt`、`negative_prompt`、`width`、`height`、`steps`、`cfg`、`seed`、`batch_size`；<br>`extra_params`：自定义额外参数对象（最多 64 个） |
-| `get_generation_result` | 轮询生成、模型下载或同步任务；完成后返回成品元数据及 24 小时预签名链接；支持分页。 | `job_id`：UUID v4（必填）；<br>`offset`：0–500，默认 `0`；<br>`limit`：1–16，默认 `8` |
-| `download_model_to_r2` | 让 Pod 通过公网 HTTPS 下载模型文件到本地，并自动上传到 R2；返回 `{ job_id, status: "queued" }`。 | `url`：公开 HTTPS URL（最长 8192 字符）；<br>`category`：ComfyUI 模型分类（如 `checkpoints`、`diffusion_models`、`text_encoders`、`vae`、`loras`）；<br>`filename`：文件名；<br>`auth_token`：可选 Bearer Token（1–2048 个可打印非空字符）；<br>`sha256`：可选 64 位十六进制校验值 |
+| `get_generation_result` | 轮询生成、模型下载、模型拉取或同步任务；生成完成后返回成品元数据及 24 小时预签名链接，支持分页。 | `job_id`：UUID v4（必填）；<br>`offset`：0–500，默认 `0`；<br>`limit`：1–16，默认 `8` |
+| `download_model_to_r2` | 让 Pod 通过公网 HTTPS 下载模型并上传到 R2，可同时登记到 profile。返回 `{ job_id, status: "queued" }`。 | `url`（公开 HTTPS URL）、`category`、`filename`、`auth_token`（可选 Bearer Token）、`sha256`（可选）、`add_to_profile`（可选 profile 名）、`optional`（仅用于登记，默认 `false`） |
+| `pull_from_r2` | 将 R2 中已有的模型拉取到当前 Pod，无需重启。返回 `{ job_id, status: "queued" }`。 | `profile`（profile 名）、`paths`（1–50 个相对于 `models/` 的路径），至少传一项 |
 | `sync_to_r2` | 把 Pod 本地模型和已保存工作流上传到 R2；返回 `{ job_id, status: "queued" }`。 | 无参数 |
-| `open_webui_url` | 获取带认证信息的 ComfyUI WebUI 地址和就绪状态（与 `get_status` 返回同一份状态信息）。 | 无参数 |
+| `open_webui_url` | 获取受认证保护的 ComfyUI WebUI 地址和就绪状态，并尝试重置闲置倒计时。 | 无参数 |
 | `stop_comfyui` | 终止当前 Pod，立即停止 RunPod 计费；已上传到 R2 的成品仍然保留。 | 无参数 |
+
+`get_status` 和 `open_webui_url` 会在倒计时剩余 300 秒或更少时返回 `idle_warning`。讨论提示词或编辑工作流时可调用 `keep_alive`。保存预设也会尝试重置当前 Pod 的倒计时，结果由 `keep_alive_applied` 表示。传 `overwrite: false` 时，保存工具会在 R2 已有同名预设的情况下返回冲突。
 
 ### 生成参数限制（`submit_generation`）
 
@@ -96,14 +103,14 @@ Pod 端口说明：
 
 ### 任务状态与结果
 
-- 任务状态：`queued` → `running` → `uploading` → `completed` / `failed`。
-- 任务类型 `kind`：`generation`（生成）、`model_download`（模型下载）、`sync`（同步到 R2）。
+- 任务从 `queued` 进入 `running`，可以经过 `uploading`，最终进入 `completed` 或 `failed`。
+- `kind` 包含 `generation`（生成）、`model_download`（模型下载）、`model_pull`（从 R2 拉取）和 `sync`（同步到 R2）。
 - 生成任务完成后，`outputs` 中的每项包含 `key`、`filename`、`content_type`、`size_bytes`，以及：
   - `download_url`：R2 预签名下载链接，**有效期 86,400 秒（24 小时）**；
   - `preview_url`：图片输出可能附带缩略图链接（可选）。
 - 返回中还包含 `total_outputs`、`url_expires_in_seconds`、`next_offset`；用 `next_offset` 作为下一次的 `offset` 翻页。
 - 任务元数据保存在 R2 `jobs/<job_id>.json`，Pod 销毁后仍可查询已完成任务的结果（直到对应 R2 对象被删除）。
-- `sync_to_r2` 完成后返回 `synced_objects` 数量；`download_model_to_r2` 完成后返回 `model_key`。
+- `sync_to_r2` 完成后返回 `synced_objects`，`download_model_to_r2` 完成后返回 `model_key`，`pull_from_r2` 完成后返回实际拉取数量 `pulled_models`。
 
 ### 典型调用顺序（示意）
 
@@ -460,7 +467,7 @@ Pod 使用**临时容器盘**，没有持久化卷；R2 才是真正的持久化
 }
 ```
 
-- `models` 是数组，最多 500 项。
+- Pod 可读取最多 500 个 `models` 条目。`save_profile` 每次可保存最多 200 项。
 - `path` 相对于 ComfyUI 的 `models/` 目录，也就是 R2 中的 `models/<path>`。例如：
   - `checkpoints/my-sdxl.safetensors`
   - `diffusion_models/flux1-dev.safetensors`
@@ -554,7 +561,7 @@ Pod 使用**临时容器盘**，没有持久化卷；R2 才是真正的持久化
 
 ### 5.4 用 `download_model_to_r2` 让 RunPod 海外高速代下模型
 
-`download_model_to_r2` 要求当前已有活跃 Pod，且 Pod 阶段为 `starting_comfyui` 或 `ready`。它会：
+R2 负责存储对象，HTTPS 下载和上传由 RunPod Pod 使用其网络连接完成。`download_model_to_r2` 要求 Pod 处于 `starting_comfyui` 或 `ready`。它会：
 
 1. 在 Pod 内通过 HTTPS 流式下载模型到 `/opt/ComfyUI/models/<category>/<filename>`；
 2. 同时用 `s5cmd` 上传到 R2 `models/<category>/<filename>`；
@@ -567,6 +574,7 @@ Pod 使用**临时容器盘**，没有持久化卷；R2 才是真正的持久化
   "url": "https://huggingface.co/<repo>/resolve/main/<model>.safetensors",
   "category": "checkpoints",
   "filename": "my-model.safetensors",
+  "add_to_profile": "my-sdxl",
   "sha256": "<可选，64 位十六进制 SHA-256>"
 }
 ```
@@ -576,7 +584,7 @@ Pod 使用**临时容器盘**，没有持久化卷；R2 才是真正的持久化
 1. 先 `start_comfyui({ "profile": "default" })`，轮询 `get_status()` 到 `ready`（或至少 `starting_comfyui`）。
 2. 调 `download_model_to_r2`，记下返回的 `job_id`。
 3. 轮询 `get_generation_result({ "job_id": "..." })`，直到 `status == "completed"`，响应中的 `model_key` 就是 R2 路径。
-4. 把该模型路径加入你的 profile（例如 `checkpoints/my-model.safetensors`，写入 `profiles/<name>.json` 的 `models`），然后上传到 R2 `profiles/<name>.json`。
+4. 使用 `add_to_profile` 时，任务入队后即按路径更新 R2 profile，缺失时会使用内置 profile 或新建 profile。使用该 profile 前先确认下载成功。也可以通过 `save_profile` 自行保存模型列表。
 5. 以后 `start_comfyui({ "profile": "<name>" })` 启动 Pod 时，会自动从 R2 同步该模型。生成工作流时，模型名填 `my-model.safetensors`（ComfyUI 在对应类别目录中查找）。
 
 约束与提示：
@@ -588,6 +596,8 @@ Pod 使用**临时容器盘**，没有持久化卷；R2 才是真正的持久化
 - 如果你手动把模型上传到 R2（例如通过 Cloudflare 控制台放到 `models/checkpoints/...`），也能达到同样效果；`download_model_to_r2` 的优势是利用 RunPod 海外节点带宽和自动落盘。
 
 ### 5.5 如何添加自定义预设
+
+可以在 MCP 中用 `get_preset` 读取现有预设，再通过 `save_workflow` 或 `save_profile` 保存。如果模型已经在 R2，调用 `pull_from_r2({ "profile": "my-sdxl" })` 或 `pull_from_r2({ "paths": ["checkpoints/my-model.safetensors"] })` 即可在当前 Pod 加载模型，并用 `get_generation_result` 确认完成。
 
 1. 把你自己的 `*.json` 放到 `presets/profiles/` 或 `presets/workflows/`（文件名即 R2 中的 `<name>`，会校验 JSON 合法性和 256 KiB 限制）。
 2. 运行：

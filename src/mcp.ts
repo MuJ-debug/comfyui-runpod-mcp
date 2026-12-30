@@ -69,11 +69,16 @@ export async function handleMcp(request: Request, env: Env) {
 
   // Pair each schema with its own handler so its parsed inputs stay type-checked.
   register("list_workflows", tools.list_workflows.schema, tools.list_workflows.description, tools.list_workflows.handle);
+  register("get_preset", tools.get_preset.schema, tools.get_preset.description, tools.get_preset.handle);
+  register("save_workflow", tools.save_workflow.schema, tools.save_workflow.description, tools.save_workflow.handle);
+  register("save_profile", tools.save_profile.schema, tools.save_profile.description, tools.save_profile.handle);
   register("start_comfyui", tools.start_comfyui.schema, tools.start_comfyui.description, tools.start_comfyui.handle);
   register("get_status", tools.get_status.schema, tools.get_status.description, tools.get_status.handle);
+  register("keep_alive", tools.keep_alive.schema, tools.keep_alive.description, tools.keep_alive.handle);
   register("submit_generation", tools.submit_generation.schema, tools.submit_generation.description, tools.submit_generation.handle);
   register("get_generation_result", tools.get_generation_result.schema, tools.get_generation_result.description, tools.get_generation_result.handle);
   register("download_model_to_r2", tools.download_model_to_r2.schema, tools.download_model_to_r2.description, tools.download_model_to_r2.handle);
+  register("pull_from_r2", tools.pull_from_r2.schema, tools.pull_from_r2.description, tools.pull_from_r2.handle);
   register("sync_to_r2", tools.sync_to_r2.schema, tools.sync_to_r2.description, tools.sync_to_r2.handle);
   register("open_webui_url", tools.open_webui_url.schema, tools.open_webui_url.description, tools.open_webui_url.handle);
   register("stop_comfyui", tools.stop_comfyui.schema, tools.stop_comfyui.description, tools.stop_comfyui.handle);

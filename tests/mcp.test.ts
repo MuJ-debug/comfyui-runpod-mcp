@@ -11,8 +11,10 @@ const workflow = { "1": { class_type: "TextEncoder", inputs: { text: "{{prompt}}
 const generationId = "11111111-1111-4111-8111-111111111111";
 const downloadId = "22222222-2222-4222-8222-222222222222";
 const syncId = "33333333-3333-4333-8333-333333333333";
+const pullId = "44444444-4444-4444-8444-444444444444";
 const activeKey = "state/active_pod.json";
 const resultKey = `jobs/${generationId}.json`;
+const activePod = { pod_id: "test-pod", gpu_type: "test-gpu", profile: "default", name: "test", bridge_token: "bridge-token" };
 
 function fakeBucket() {
   const objects = new Map<string, { text: string; etag: string }>();
@@ -94,7 +96,13 @@ function fixture() {
     expect(result.content).toEqual([{ type: "text", text: JSON.stringify(result.structuredContent) }]);
     return result.structuredContent!;
   }
-  return { env, bucket, rpc, call, success };
+  async function failure(name: string, args?: Record<string, unknown>) {
+    const result = await call(name, args);
+    expect(result.isError).toBe(true);
+    return result.content[0]?.text;
+  }
+  const trackPod = () => bucket.put(activeKey, JSON.stringify(activePod));
+  return { env, bucket, rpc, call, success, failure, trackPod };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -162,8 +170,9 @@ describe("Worker HTTP and MCP tools", () => {
     expect(response.status).toBe(200);
     const { result } = await response.json();
     expect(result.tools.map(({ name }: { name: string }) => name)).toEqual([
-      "list_workflows", "start_comfyui", "get_status", "submit_generation", "get_generation_result",
-      "download_model_to_r2", "sync_to_r2", "open_webui_url", "stop_comfyui",
+      "list_workflows", "get_preset", "save_workflow", "save_profile", "start_comfyui", "get_status", "keep_alive",
+      "submit_generation", "get_generation_result", "download_model_to_r2", "pull_from_r2", "sync_to_r2",
+      "open_webui_url", "stop_comfyui",
     ]);
     expect(await success("list_workflows")).toMatchObject({
       workflows: { items: expect.arrayContaining([
@@ -311,6 +320,10 @@ describe("Worker HTTP and MCP tools", () => {
       expect(headers.get("Authorization")).toBe(`Bearer ${bridgeToken}`);
       expect(init?.redirect).toBe("manual");
       if (url === bridge + "/health" && method === "GET") return Response.json(health);
+      if (url === bridge + "/keepalive" && method === "POST") {
+        expect(body).toEqual({});
+        return Response.json({ ok: true, idle_timeout_minutes: 7, idle_shutdown_seconds: 420 });
+      }
       if (url === bridge + "/jobs" && method === "POST") {
         expect(body).toEqual({ workflow: { "1": { class_type: "TextEncoder", inputs: { text: "Sunlit trees" } } } });
         return Response.json({ job_id: generationId, status: "queued" }, { status: 202 });
@@ -402,5 +415,247 @@ describe("Worker HTTP and MCP tools", () => {
       isError: true, content: [{ type: "text", text: "Job output key does not belong to this job." }],
     });
     expect(request).not.toHaveBeenCalled();
+  });
+});
+
+describe("R2 presets and hot-loading models", () => {
+  it("reads R2 overrides, falls back for missing preset keys and reports missing presets", async () => {
+    const { bucket, success, failure } = fixture();
+    const workflowKey = "workflows/sdxl_txt2img.json";
+    const profileKey = "profiles/default.json";
+    const workflowLookup = { kind: "workflow", name: "sdxl_txt2img" };
+    const profileLookup = { kind: "profile", name: "default" };
+    expect(await success("get_preset", workflowLookup)).toEqual({
+      ...workflowLookup, key: workflowKey, source: "bundled", content: expect.objectContaining({ workflow: expect.any(Object) }),
+    });
+    await bucket.put(workflowKey, JSON.stringify(workflow));
+    expect(await success("get_preset", workflowLookup)).toEqual({
+      ...workflowLookup, key: workflowKey, source: "r2", content: workflow,
+    });
+    await bucket.put("profiles/unrelated.json", "{}");
+    expect(await success("get_preset", profileLookup)).toEqual({
+      ...profileLookup, key: profileKey, source: "bundled", content: expect.objectContaining({ models: expect.any(Array) }),
+    });
+    expect(await failure("get_preset", { kind: "workflow", name: "constructor" })).toMatch(/not found.*404/);
+    expect(await failure("get_preset", { kind: "profile", name: "missing" })).toMatch(/not found.*404/);
+  });
+
+  it("saves an object and a JSON manifest to R2 while the Pod is stopped, with an atomic overwrite guard", async () => {
+    const { bucket, success, failure } = fixture();
+    const request = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", request);
+    const key = "workflows/draft.json";
+    const graph = { "1": { class_type: "TextEncoder", inputs: { text: "Forest" } } };
+    const manifest = { description: "A draft", defaults: { prompt: "Trees" }, workflow };
+    expect(await success("save_workflow", { name: "draft", workflow_json: graph, overwrite: false })).toEqual({
+      name: "draft", key, saved: true, keep_alive_applied: false,
+    });
+    expect(bucket.put).toHaveBeenCalledWith(key, JSON.stringify(graph), {
+      onlyIf: new Headers({ "If-None-Match": "*" }), httpMetadata: { contentType: "application/json" },
+    });
+    expect(await failure("save_workflow", { name: "draft", workflow_json: manifest, overwrite: false })).toMatch(/already exists.*409/);
+    expect(await (await bucket.get(key))?.json()).toEqual(graph);
+    await success("save_workflow", { name: "draft", workflow_json: JSON.stringify(manifest, null, 2) });
+    expect(await (await bucket.get(key))?.json()).toEqual(manifest);
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("rejects invalid JSON, broken workflow graphs and manifests, and oversized inputs before saving", async () => {
+    const { bucket, failure } = fixture();
+    for (const [workflow_json, message] of [
+      ["{", /must contain valid JSON/],
+      [{ "1": {} }, /Invalid API-format ComfyUI node/],
+      [{ workflow, defaults: { prompt: "trees" }, parameters: { prompt: [{ node: "2", input: "text" }] } }, /Invalid workflow target/],
+      [{ workflow }, /Missing workflow parameter/],
+      [{ ...workflow, "1": { class_type: "TextEncoder", inputs: { text: "é".repeat(132_000) } } }, /exceeds 256 KiB/],
+      [JSON.stringify({ "1": { class_type: "TextEncoder", inputs: {} } }) + " ".repeat(256 * 1024), /exceeds 256 KiB/],
+    ] as const) {
+      expect(await failure("save_workflow", { name: "invalid", workflow_json })).toMatch(message);
+    }
+    expect(bucket.put).not.toHaveBeenCalled();
+  });
+
+  it("saves a profile with defaults, validates storage paths, and honors overwrite false", async () => {
+    const { bucket, success, failure } = fixture();
+    const key = "profiles/travel.json";
+    const content = { description: "Travel models", models: [
+      { path: "checkpoints/inside/model v1.bin", optional: false }, { path: "vae/é.bin", optional: true },
+    ] };
+    expect(await success("save_profile", { name: "travel", ...content, models: [
+      { path: content.models[0]!.path }, content.models[1],
+    ] })).toEqual({ name: "travel", key, model_count: 2, saved: true, keep_alive_applied: false });
+    expect(await success("get_preset", { kind: "profile", name: "travel" })).toEqual({
+      kind: "profile", name: "travel", key, source: "r2", content,
+    });
+    expect(await failure("save_profile", { name: "travel", models: [], overwrite: false })).toMatch(/already exists.*409/);
+    for (const path of ["../file", "/checkpoints/file", "checkpoints/../file", "checkpoints", "a//b", "a/b\\c",
+      "a/b\u0000", "a/b\uD800", `a/${"x".repeat(241)}`, `a/${"é".repeat(200)}/${"é".repeat(200)}`]) {
+      expect(await failure("save_profile", { name: "travel", models: [{ path }] })).toMatch(/safe relative/);
+    }
+    expect(await (await bucket.get(key))?.json()).toEqual(content);
+  });
+
+  it("best-effort resets the idle countdown after saving either preset and handles a booting Pod", async () => {
+    const { success, trackPod } = fixture();
+    await trackPod();
+    const request = vi.fn<typeof fetch>(async () => Response.json({
+      ok: true, idle_timeout_minutes: 15, idle_shutdown_seconds: 900,
+    }));
+    vi.stubGlobal("fetch", request);
+    const draft = { name: "draft", workflow_json: { "1": { class_type: "SaveImage", inputs: {} } } };
+    expect(await success("save_workflow", draft)).toMatchObject({ saved: true, keep_alive_applied: true });
+    expect(await success("save_profile", { name: "draft", models: [] })).toMatchObject({ saved: true, keep_alive_applied: true });
+    expect(request).toHaveBeenCalledTimes(2);
+    expect(request).toHaveBeenLastCalledWith(bridge + "/keepalive", expect.objectContaining({
+      method: "POST", body: "{}", headers: expect.objectContaining({ Authorization: "Bearer bridge-token" }),
+    }));
+    request.mockResolvedValueOnce(Response.json({ error: "Starting" }, { status: 503 }));
+    request.mockRejectedValueOnce(new Error("Unreachable"));
+    expect(await success("save_workflow", draft)).toMatchObject({ saved: true, keep_alive_applied: false });
+    expect(await success("save_profile", { name: "draft", models: [] })).toMatchObject({ saved: true, keep_alive_applied: false });
+  });
+
+  it("registers queued downloads in new, bundled, and existing profiles without duplicating paths", async () => {
+    const { bucket, success, trackPod } = fixture();
+    await trackPod();
+    const request = vi.fn<typeof fetch>(async () => Response.json({ job_id: downloadId, status: "queued" }, { status: 202 }));
+    vi.stubGlobal("fetch", request);
+    const download = { url: "https://models.example/model.bin", category: "checkpoints", filename: "model.bin" };
+    const path = "checkpoints/model.bin";
+    const readProfile = async (name: string) => (await bucket.get(`profiles/${name}.json`))?.json();
+    const bundled = (await success("get_preset", { kind: "profile", name: "default" })).content as { models: unknown[] };
+    expect(await success("download_model_to_r2", { ...download, add_to_profile: "default", optional: true }))
+      .toEqual({ job_id: downloadId, status: "queued" });
+    expect(await readProfile("default")).toEqual({ ...bundled, models: [...bundled.models, { path, optional: true }] });
+    await success("download_model_to_r2", { ...download, add_to_profile: "default" });
+    expect(await readProfile("default")).toEqual({ ...bundled, models: [...bundled.models, { path, optional: false }] });
+    await success("download_model_to_r2", { ...download, add_to_profile: "new" });
+    expect(await readProfile("new")).toEqual({ models: [{ path, optional: false }] });
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(request).toHaveBeenLastCalledWith(bridge + "/models/download", expect.objectContaining({
+      method: "POST", body: JSON.stringify(download), headers: expect.objectContaining({ Authorization: "Bearer bridge-token" }),
+    }));
+  });
+
+  it("preserves concurrent profile edits and skips registration if the Pod rejects the download", async () => {
+    const { bucket, success, failure, trackPod } = fixture();
+    await trackPod();
+    const request = vi.fn<typeof fetch>(async () => Response.json({ job_id: downloadId, status: "queued" }));
+    vi.stubGlobal("fetch", request);
+    const download = { url: "https://models.example/model.bin", category: "checkpoints", filename: "model.bin", add_to_profile: "draft" };
+    const key = "profiles/draft.json";
+    const concurrent = { description: "Concurrent edit", models: [{ path: "vae/other.bin", optional: true }] };
+    const put = bucket.put.getMockImplementation()!;
+    bucket.put.mockImplementationOnce(async (...args) => {
+      await put(key, JSON.stringify(concurrent));
+      return put(...args);
+    });
+    await success("download_model_to_r2", download);
+    expect(await (await bucket.get(key))?.json()).toEqual({
+      ...concurrent, models: [...concurrent.models, { path: "checkpoints/model.bin", optional: false }],
+    });
+    request.mockResolvedValueOnce(Response.json({ error: "Wait for initial sync." }, { status: 503 }));
+    expect(await failure("download_model_to_r2", { ...download, add_to_profile: "rejected" })).toMatch(/Wait for initial sync/);
+    expect(await bucket.get("profiles/rejected.json")).toBeNull();
+  });
+
+  it("queues an authenticated model pull and returns model_pull metadata from the Pod and R2", async () => {
+    const { bucket, success, failure, trackPod } = fixture();
+    const paths = ["checkpoints/nested/model.bin"];
+    const input = { profile: "default", paths };
+    const metadata = { kind: "model_pull", job_id: pullId, status: "completed", pulled_models: 4 };
+    await trackPod();
+    const request = vi.fn<typeof fetch>(async (url) => {
+      if (url === bridge + "/models/pull") return Response.json({ job_id: pullId, status: "queued" }, { status: 202 });
+      if (url === bridge + `/jobs/${pullId}`) return Response.json(metadata);
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", request);
+    expect(await failure("pull_from_r2")).toMatch(/Provide a profile or paths/);
+    expect(await failure("pull_from_r2", { paths: ["checkpoints/../model.bin"] })).toMatch(/safe relative/);
+    expect(request).not.toHaveBeenCalled();
+    for (const args of [input, { paths }, { profile: "default" }]) {
+      expect(await success("pull_from_r2", args)).toEqual({ job_id: pullId, status: "queued" });
+      expect(request).toHaveBeenLastCalledWith(bridge + "/models/pull", expect.objectContaining({
+        method: "POST", body: JSON.stringify(args), headers: expect.objectContaining({ Authorization: "Bearer bridge-token" }),
+      }));
+    }
+    expect(await success("get_generation_result", { job_id: pullId })).toEqual(metadata);
+    expect(request).toHaveBeenLastCalledWith(bridge + `/jobs/${pullId}`, expect.objectContaining({ method: "GET" }));
+    await bucket.put(`jobs/${pullId}.json`, JSON.stringify(metadata));
+    await bucket.delete(activeKey);
+    request.mockClear();
+    expect(await success("get_generation_result", { job_id: pullId })).toEqual(metadata);
+    expect(request).not.toHaveBeenCalled();
+  });
+});
+
+describe("Interactive idle countdown", () => {
+  it("resets the countdown explicitly, accepts an integer timeout, and explains Pod errors", async () => {
+    const { success, failure, trackPod } = fixture();
+    const request = vi.fn<typeof fetch>(async (_url, init) => {
+      const minutes = JSON.parse(String(init?.body)).idle_timeout_minutes ?? 15;
+      return Response.json({ ok: true, idle_timeout_minutes: minutes, idle_shutdown_seconds: minutes * 60 });
+    });
+    vi.stubGlobal("fetch", request);
+    expect(await failure("keep_alive")).toMatch(/Start ComfyUI/);
+    await trackPod();
+    for (const idle_timeout_minutes of [0, 1441, 1.5, "7"]) {
+      expect(await failure("keep_alive", { idle_timeout_minutes })).toBeTruthy();
+    }
+    expect(request).not.toHaveBeenCalled();
+    expect(await success("keep_alive")).toEqual({
+      pod_id: "test-pod", status: "ok", idle_timeout_minutes: 15, idle_shutdown_seconds: 900,
+    });
+    expect(await success("keep_alive", { idle_timeout_minutes: 1440 })).toEqual({
+      pod_id: "test-pod", status: "ok", idle_timeout_minutes: 1440, idle_shutdown_seconds: 86400,
+    });
+    expect(request).toHaveBeenLastCalledWith(bridge + "/keepalive", expect.objectContaining({
+      method: "POST", body: '{"idle_timeout_minutes":1440}', headers: expect.objectContaining({ Authorization: "Bearer bridge-token" }),
+    }));
+    request.mockResolvedValueOnce(Response.json({ error: "Pod idle termination is in progress." }, { status: 503 }));
+    expect(await failure("keep_alive")).toMatch(/termination is in progress/);
+  });
+
+  it("warns when 300 seconds or less remain and resets only for interactive requests", async () => {
+    const { success, trackPod } = fixture();
+    await trackPod();
+    let seconds: number | null = 300;
+    const request = vi.fn<typeof fetch>(async (url) => {
+      if (url === provider + "/test-pod") return Response.json({ id: "test-pod", status: "RUNNING" });
+      if (url === bridge + "/health") {
+        return Response.json({ status: "ready", queue_depth: 0, idle_shutdown_seconds: seconds, active_jobs: 0 });
+      }
+      if (url === bridge + "/keepalive") {
+        seconds = 900;
+        return Response.json({ ok: true, idle_timeout_minutes: 15, idle_shutdown_seconds: seconds });
+      }
+      throw new Error(`Unexpected request: ${url}`);
+    });
+    vi.stubGlobal("fetch", request);
+    expect(await success("get_status")).toMatchObject({
+      idle_warning: "Pod will auto-terminate in 300s. Call keep_alive to reset or extend the idle timer.",
+    });
+    seconds = 0;
+    expect(await success("get_status", { keep_alive: false })).toMatchObject({ idle_warning: expect.stringContaining("in 0s") });
+    for (const countdown of [301, null]) {
+      seconds = countdown;
+      expect(await success("get_status")).not.toHaveProperty("idle_warning");
+    }
+    expect(request.mock.calls.filter(([url]) => url === bridge + "/keepalive")).toHaveLength(0);
+    for (const [tool, args] of [["get_status", { keep_alive: true }], ["open_webui_url", {}]] as const) {
+      seconds = 300;
+      const status = await success(tool, args);
+      expect(status.idle_shutdown_seconds).toBe(900);
+      expect(status).not.toHaveProperty("idle_warning");
+    }
+    expect(request.mock.calls.filter(([url]) => url === bridge + "/keepalive")).toHaveLength(2);
+    const respond = request.getMockImplementation()!;
+    request.mockImplementation(async (...args) => args[0] === bridge + "/keepalive"
+      ? Response.json({ error: "Pod idle termination is in progress." }, { status: 503 }) : respond(...args));
+    seconds = 0;
+    expect(await success("open_webui_url")).toMatchObject({
+      webui_url: "https://test-pod-8188.proxy.runpod.net", idle_warning: expect.stringContaining("in 0s"),
+    });
   });
 });
