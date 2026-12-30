@@ -169,10 +169,14 @@ describe("Worker HTTP and MCP tools", () => {
       workflows: { items: expect.arrayContaining([
         { name: "sdxl_txt2img", description: expect.any(String), source: "bundled" },
         { name: "photo_sdxl", description: expect.any(String), source: "bundled" },
+        { name: "photo_chroma", description: expect.any(String), source: "bundled" },
+        { name: "photo_zimage", description: expect.any(String), source: "bundled" },
       ]) },
       profiles: { items: expect.arrayContaining([
         { name: "default", description: expect.any(String), source: "bundled" },
         { name: "photo_sdxl", description: expect.any(String), source: "bundled" },
+        { name: "photo_chroma", description: expect.any(String), source: "bundled" },
+        { name: "photo_zimage", description: expect.any(String), source: "bundled" },
       ]) },
     });
     await bucket.put("workflows/custom.json", JSON.stringify(workflow));
@@ -217,6 +221,53 @@ describe("Worker HTTP and MCP tools", () => {
       extra_params: { checkpoint_name: "bigasp.safetensors", hires_steps: 14, hires_denoise: 0.3 },
     })).toEqual({ job_id: generationId, status: "queued" });
     expect(bucket.get).toHaveBeenCalledWith("workflows/photo_sdxl.json");
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      name: "photo_chroma",
+      extraParams: { shift: 1.5 },
+      expectedNodes: {
+        "1": { inputs: { unet_name: "Chroma1-HD-fp8mixed.safetensors" } },
+        "5": { inputs: { shift: 1.5 } },
+        "6": { inputs: { text: "Candid portrait in daylight" } },
+        "11": { inputs: { steps: 28 } },
+        "15": { class_type: "SaveImage", inputs: { filename_prefix: "photo_chroma" } },
+      },
+    },
+    {
+      name: "photo_zimage",
+      extraParams: { lora1_strength: 0.6, lora2_strength: 0, shift: 2.5, hires_denoise: 0.2 },
+      expectedNodes: {
+        "1": { inputs: { ckpt_name: "z-image-turbo-fp8-aio.safetensors" } },
+        "2": { inputs: { strength_model: 0.6 } },
+        "3": { inputs: { strength_model: 0 } },
+        "4": { inputs: { shift: 2.5 } },
+        "5": { inputs: { text: "Candid portrait in daylight" } },
+        "8": { inputs: { steps: 10 } },
+        "12": { inputs: { steps: 8, sampler_name: "res_multistep", denoise: 0.2 } },
+        "14": { class_type: "SaveImage", inputs: { filename_prefix: "photo_zimage" } },
+      },
+    },
+  ])("submits the bundled $name workflow with overrides", async ({ name, extraParams, expectedNodes }) => {
+    const { bucket, success } = fixture();
+    await bucket.put(activeKey, JSON.stringify({
+      name: "comfy-mcp-test", pod_id: "test-pod", bridge_token: "bridge-token",
+      gpu_type: "Test GPU", profile: name,
+    }));
+    const request = vi.fn<typeof fetch>(async (url, init) => {
+      expect(url).toBe(bridge + "/jobs");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toMatchObject({ workflow: expectedNodes });
+      return Response.json({ job_id: generationId, status: "queued" }, { status: 202 });
+    });
+    vi.stubGlobal("fetch", request);
+
+    expect(await success("submit_generation", {
+      workflow: name, prompt: "Candid portrait in daylight", extra_params: extraParams,
+    })).toEqual({ job_id: generationId, status: "queued" });
+    expect(bucket.get).toHaveBeenCalledWith(`workflows/${name}.json`);
     expect(request).toHaveBeenCalledTimes(1);
   });
 

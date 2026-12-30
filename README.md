@@ -121,6 +121,13 @@ Pod 端口说明：
 
 `photo_sdxl` 使用 ComfyUI 原生节点分两阶段生成写实人像。先用 LUSTIFY 生成，再用 4x-UltraSharp 放大并缩放到 1.5 倍分辨率，最后细化皮肤纹理（默认从 896 × 1344 到 1344 × 2016）。启动前请将 `checkpoints/lustify.safetensors` 和 `upscale_models/4x-UltraSharp.pth` 上传到 R2 的 `models/` 下。换用 Big Lust 或 BigASP 时，更新 profile 的 checkpoint 路径，并在提交时通过 `extra_params.checkpoint_name` 指定相同的文件名。
 
+`photo_chroma` 和 `photo_zimage` 均使用 ComfyUI v0.36.0 原生节点，无需安装插件。将对应 profile 中的必需模型按原路径上传到 R2 的 `models/` 下，启动时选择同名 profile，提交时选择同名 workflow。
+
+- `photo_chroma` 使用 Chroma1-HD 8.9B FP8、T5-XXL FP8 和 AE VAE，默认以 896 × 1280、28 步生成，支持自然语言 `negative_prompt`。参考 [Chroma1-HD 官方工作流](https://huggingface.co/lodestones/Chroma1-HD/blob/main/ComfyUI_Chroma1-HD_T2I-workflow.json)。
+- `photo_zimage` 使用集成 Qwen3-4B 和 VAE 的 Z-Image-Turbo FP8 AIO。先生成 832 × 1216 图像，再用 Lanczos 放大 1.5 倍并细化至 1248 × 1824。负面条件由 `ConditioningZeroOut` 提供，提交时省略 `negative_prompt`。参考 [ZIT-AIO v2.0 工作流](https://huggingface.co/SeeSee21/Z-Image-Turbo-AIO/blob/main/workflows/ZIT-AIO-v2.0.json)。
+
+调试 `photo_zimage` 时，可在 `extra_params` 中从默认值 `lora1_strength: 0.45`（Amateur Photography）和 `lora2_strength: 0.5`（NSFW Master）开始，固定种子并逐个小幅调整。将任一强度设为 `0` 可关闭该 LoRA 的效果，仍需保留对应模型文件。
+
 ---
 
 ## 4. 从零开始部署教程（保姆级步骤）

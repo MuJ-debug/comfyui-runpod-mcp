@@ -1,0 +1,8 @@
+{
+  "description": "Next-generation uncensored Chroma1-HD profile with an 8.9B scaled FP8 diffusion model, T5-XXL FP8 text encoder, and AE VAE.",
+  "models": [
+    { "path": "diffusion_models/Chroma1-HD-fp8mixed.safetensors", "optional": false },
+    { "path": "text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors", "optional": false },
+    { "path": "vae/ae.safetensors", "optional": false }
+  ]
+}

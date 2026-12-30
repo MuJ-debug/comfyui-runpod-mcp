@@ -5,20 +5,25 @@ import { makePresigner, readJson } from "./r2";
 import { parameterShape, patchWorkflow } from "./workflow";
 import sdxl from "../presets/workflows/sdxl_txt2img.json";
 import photoSdxl from "../presets/workflows/photo_sdxl.json";
+import photoChroma from "../presets/workflows/photo_chroma.json";
+import photoZimage from "../presets/workflows/photo_zimage.json";
 import flux from "../presets/workflows/flux_txt2img.json";
 import wan from "../presets/workflows/wan_txt2video.json";
 import defaultProfile from "../presets/profiles/default.json";
 import illustrious from "../presets/profiles/sdxl_illustrious.json";
 import photoSdxlProfile from "../presets/profiles/photo_sdxl.json";
+import photoChromaProfile from "../presets/profiles/photo_chroma.json";
+import photoZimageProfile from "../presets/profiles/photo_zimage.json";
 import fluxProfile from "../presets/profiles/flux_dev.json";
 import wanProfile from "../presets/profiles/wan_video.json";
 
 const workflows: Record<string, { description: string }> = {
-  sdxl_txt2img: sdxl, photo_sdxl: photoSdxl, flux_txt2img: flux, wan_txt2video: wan,
+  sdxl_txt2img: sdxl, photo_sdxl: photoSdxl, photo_chroma: photoChroma, photo_zimage: photoZimage,
+  flux_txt2img: flux, wan_txt2video: wan,
 };
 const profiles = {
   default: defaultProfile, sdxl_illustrious: illustrious, photo_sdxl: photoSdxlProfile,
-  flux_dev: fluxProfile, wan_video: wanProfile,
+  photo_chroma: photoChromaProfile, photo_zimage: photoZimageProfile, flux_dev: fluxProfile, wan_video: wanProfile,
 };
 const cursor = z.string().min(1).max(8192).optional();
 const listInput = z.object({

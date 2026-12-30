@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import photoSdxl from "../presets/workflows/photo_sdxl.json";
+import photoChroma from "../presets/workflows/photo_chroma.json";
+import photoZimage from "../presets/workflows/photo_zimage.json";
 import { patchWorkflow } from "../src/workflow";
 
 describe("photo_sdxl preset", () => {
@@ -42,6 +44,96 @@ describe("photo_sdxl preset", () => {
       "9": { inputs: { scale_by: 0.5 } },
       "11": { inputs: { ...sampler, steps: 12, denoise: 0.25 } },
     });
+  });
+});
+
+describe("photo_chroma preset", () => {
+  it("patches defaults and wires the Chroma sampling graph", () => {
+    expect(patchWorkflow(photoChroma)).toEqual({
+      "1": { class_type: "UNETLoader", inputs: {
+        unet_name: "Chroma1-HD-fp8mixed.safetensors", weight_dtype: "default",
+      } },
+      "2": { class_type: "CLIPLoader", inputs: {
+        clip_name: "t5xxl_fp8_e4m3fn_scaled.safetensors", type: "chroma", device: "default",
+      } },
+      "3": { class_type: "T5TokenizerOptions", inputs: { clip: ["2", 0], min_padding: 1, min_length: 0 } },
+      "4": { class_type: "VAELoader", inputs: { vae_name: "ae.safetensors" } },
+      "5": { class_type: "ModelSamplingAuraFlow", inputs: { model: ["1", 0], shift: 1 } },
+      "6": { class_type: "CLIPTextEncode", inputs: { clip: ["3", 0], text: photoChroma.defaults.prompt } },
+      "7": { class_type: "CLIPTextEncode", inputs: { clip: ["3", 0], text: photoChroma.defaults.negative_prompt } },
+      "8": { class_type: "EmptySD3LatentImage", inputs: { width: 896, height: 1280, batch_size: 1 } },
+      "9": { class_type: "CFGGuider", inputs: { model: ["5", 0], positive: ["6", 0], negative: ["7", 0], cfg: 3.8 } },
+      "10": { class_type: "KSamplerSelect", inputs: { sampler_name: "euler" } },
+      "11": { class_type: "BetaSamplingScheduler", inputs: { model: ["5", 0], steps: 28, alpha: 0.45, beta: 0.45 } },
+      "12": { class_type: "RandomNoise", inputs: { noise_seed: 1 } },
+      "13": { class_type: "SamplerCustomAdvanced", inputs: {
+        noise: ["12", 0], guider: ["9", 0], sampler: ["10", 0], sigmas: ["11", 0], latent_image: ["8", 0],
+      } },
+      "14": { class_type: "VAEDecode", inputs: { samples: ["13", 0], vae: ["4", 0] } },
+      "15": { class_type: "SaveImage", inputs: { images: ["14", 0], filename_prefix: "photo_chroma" } },
+    });
+  });
+
+  it("applies model, shift, sampler and prompt overrides", () => {
+    expect(patchWorkflow(photoChroma, {
+      negative_prompt: "The photograph is out of focus.",
+      extra_params: { unet_name: "another-chroma.safetensors", shift: 1.5, sampler_name: "heun" },
+    })).toMatchObject({
+      "1": { inputs: { unet_name: "another-chroma.safetensors" } },
+      "5": { inputs: { shift: 1.5 } },
+      "7": { inputs: { text: "The photograph is out of focus." } },
+      "10": { inputs: { sampler_name: "heun" } },
+    });
+  });
+});
+
+describe("photo_zimage preset", () => {
+  it("patches defaults and wires both LoRAs and both sampling passes", () => {
+    const conditioning = { model: ["4", 0], positive: ["5", 0], negative: ["6", 0], seed: 1, cfg: 1, scheduler: "beta" };
+    expect(patchWorkflow(photoZimage)).toEqual({
+      "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "z-image-turbo-fp8-aio.safetensors" } },
+      "2": { class_type: "LoraLoaderModelOnly", inputs: {
+        model: ["1", 0], lora_name: "zit_amateur_photo.safetensors", strength_model: 0.45,
+      } },
+      "3": { class_type: "LoraLoaderModelOnly", inputs: {
+        model: ["2", 0], lora_name: "zit_nsfw_master.safetensors", strength_model: 0.5,
+      } },
+      "4": { class_type: "ModelSamplingAuraFlow", inputs: { model: ["3", 0], shift: 3 } },
+      "5": { class_type: "CLIPTextEncode", inputs: { clip: ["1", 1], text: photoZimage.defaults.prompt } },
+      "6": { class_type: "ConditioningZeroOut", inputs: { conditioning: ["5", 0] } },
+      "7": { class_type: "EmptyLatentImage", inputs: { width: 832, height: 1216, batch_size: 1 } },
+      "8": { class_type: "KSampler", inputs: {
+        ...conditioning, latent_image: ["7", 0], steps: 10, sampler_name: "euler_ancestral", denoise: 1,
+      } },
+      "9": { class_type: "VAEDecode", inputs: { samples: ["8", 0], vae: ["1", 2] } },
+      "10": { class_type: "ImageScaleBy", inputs: { image: ["9", 0], upscale_method: "lanczos", scale_by: 1.5 } },
+      "11": { class_type: "VAEEncode", inputs: { pixels: ["10", 0], vae: ["1", 2] } },
+      "12": { class_type: "KSampler", inputs: {
+        ...conditioning, latent_image: ["11", 0], steps: 8, sampler_name: "res_multistep", denoise: 0.3,
+      } },
+      "13": { class_type: "VAEDecode", inputs: { samples: ["12", 0], vae: ["1", 2] } },
+      "14": { class_type: "SaveImage", inputs: { images: ["13", 0], filename_prefix: "photo_zimage" } },
+    });
+  });
+
+  it("applies LoRA strengths, shift and refinement overrides", () => {
+    expect(patchWorkflow(photoZimage, {
+      seed: 42,
+      extra_params: { lora1_strength: 0.6, lora2_strength: 0, shift: 2.5, hires_denoise: 0.2 },
+    })).toMatchObject({
+      "2": { inputs: { strength_model: 0.6 } },
+      "3": { inputs: { strength_model: 0 } },
+      "4": { inputs: { shift: 2.5 } },
+      "8": { inputs: { seed: 42, denoise: 1 } },
+      "12": { inputs: { seed: 42, denoise: 0.2 } },
+    });
+  });
+
+  it("declares defaults only for referenced parameters and rejects a negative prompt", () => {
+    const placeholders = JSON.stringify(photoZimage.workflow).matchAll(/"\{\{(\w+)\}\}"/g);
+    expect(new Set(Array.from(placeholders, ([, key]) => key))).toEqual(new Set(Object.keys(photoZimage.defaults)));
+    expect(() => patchWorkflow(photoZimage, { negative_prompt: "blurry" }))
+      .toThrow('Workflow does not declare parameter "negative_prompt".');
   });
 });
 
