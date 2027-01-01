@@ -6,24 +6,31 @@ import { parameterShape, patchWorkflow } from "./workflow";
 import sdxl from "../presets/workflows/sdxl_txt2img.json";
 import photoSdxl from "../presets/workflows/photo_sdxl.json";
 import photoChroma from "../presets/workflows/photo_chroma.json";
+import photoChromaPro from "../presets/workflows/photo_chroma_pro.json";
 import photoZimage from "../presets/workflows/photo_zimage.json";
+import photoZimagePro from "../presets/workflows/photo_zimage_pro.json";
 import flux from "../presets/workflows/flux_txt2img.json";
 import wan from "../presets/workflows/wan_txt2video.json";
 import defaultProfile from "../presets/profiles/default.json";
 import illustrious from "../presets/profiles/sdxl_illustrious.json";
 import photoSdxlProfile from "../presets/profiles/photo_sdxl.json";
 import photoChromaProfile from "../presets/profiles/photo_chroma.json";
+import photoChromaProProfile from "../presets/profiles/photo_chroma_pro.json";
 import photoZimageProfile from "../presets/profiles/photo_zimage.json";
+import photoZimageProProfile from "../presets/profiles/photo_zimage_pro.json";
 import fluxProfile from "../presets/profiles/flux_dev.json";
 import wanProfile from "../presets/profiles/wan_video.json";
 
 const workflows: Record<string, { description: string }> = {
   sdxl_txt2img: sdxl, photo_sdxl: photoSdxl, photo_chroma: photoChroma, photo_zimage: photoZimage,
+  photo_chroma_pro: photoChromaPro, photo_zimage_pro: photoZimagePro,
   flux_txt2img: flux, wan_txt2video: wan,
 };
 const profiles: Record<string, { description: string }> = {
   default: defaultProfile, sdxl_illustrious: illustrious, photo_sdxl: photoSdxlProfile,
-  photo_chroma: photoChromaProfile, photo_zimage: photoZimageProfile, flux_dev: fluxProfile, wan_video: wanProfile,
+  photo_chroma: photoChromaProfile, photo_zimage: photoZimageProfile,
+  photo_chroma_pro: photoChromaProProfile, photo_zimage_pro: photoZimageProProfile,
+  flux_dev: fluxProfile, wan_video: wanProfile,
 };
 const cursor = z.string().min(1).max(8192).optional();
 const listInput = z.object({
@@ -59,7 +66,7 @@ const resultInput = z.object({
 });
 const downloadInput = z.object({
   url: z.url({ protocol: /^https$/ }).max(8192),
-  category: slug,
+  category: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?:\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}){0,2}$/),
   filename: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_. -]{0,199}$/),
   auth_token: z.string().regex(/^[!-~]{1,2048}$/).optional(),
   sha256: z.string().regex(/^[a-fA-F0-9]{64}$/).optional(),

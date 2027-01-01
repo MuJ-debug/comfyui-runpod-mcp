@@ -1,0 +1,13 @@
+{
+  "description": "Models for the Z-Image-Turbo Pro workflow, including three LoRAs, face detection, SAM masking, and 4x-UltraSharp.",
+  "models": [
+    { "path": "checkpoints/z-image-turbo-fp8-aio.safetensors", "optional": false },
+    { "path": "loras/zit_amateur_photo.safetensors", "optional": false },
+    { "path": "loras/zit_nsfw_master.safetensors", "optional": false },
+    { "path": "loras/zit_detail_hands_skin.safetensors", "optional": false },
+    { "path": "upscale_models/4x-UltraSharp.pth", "optional": false },
+    { "path": "ultralytics/bbox/face_yolov8m.pt", "optional": false },
+    { "path": "ultralytics/bbox/hand_yolov8n.pt", "optional": true },
+    { "path": "sams/sam_vit_b_01ec64.pth", "optional": false }
+  ]
+}

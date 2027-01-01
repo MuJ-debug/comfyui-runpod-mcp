@@ -131,9 +131,20 @@ Pod 端口说明：
 `photo_chroma` 和 `photo_zimage` 均使用 ComfyUI v0.36.0 原生节点，无需安装插件。将对应 profile 中的必需模型按原路径上传到 R2 的 `models/` 下，启动时选择同名 profile，提交时选择同名 workflow。
 
 - `photo_chroma` 使用 Chroma1-HD 8.9B FP8、T5-XXL FP8 和 AE VAE，默认以 896 × 1280、28 步生成，支持自然语言 `negative_prompt`。参考 [Chroma1-HD 官方工作流](https://huggingface.co/lodestones/Chroma1-HD/blob/main/ComfyUI_Chroma1-HD_T2I-workflow.json)。
-- `photo_zimage` 使用集成 Qwen3-4B 和 VAE 的 Z-Image-Turbo FP8 AIO。先生成 832 × 1216 图像，再用 Lanczos 放大 1.5 倍并细化至 1248 × 1824。负面条件由 `ConditioningZeroOut` 提供，提交时省略 `negative_prompt`。参考 [ZIT-AIO v2.0 工作流](https://huggingface.co/SeeSee21/Z-Image-Turbo-AIO/blob/main/workflows/ZIT-AIO-v2.0.json)。
+- `photo_zimage` 使用集成 Qwen3-4B 和 VAE 的 Z-Image-Turbo FP8 AIO，挂载 Amateur Photography、NSFW Master 和 Detail Hands & Skin 三个 LoRA。先生成 1280 × 1920 图像，再经 4x-UltraSharp 放大 4 倍并用 Lanczos 缩到 2160 × 3240。负面条件由 `ConditioningZeroOut` 提供，提交时省略 `negative_prompt`。参考 [ZIT-AIO v2.0 工作流](https://huggingface.co/SeeSee21/Z-Image-Turbo-AIO/blob/main/workflows/ZIT-AIO-v2.0.json)。
 
-调试 `photo_zimage` 时，可在 `extra_params` 中从默认值 `lora1_strength: 0.45`（Amateur Photography）和 `lora2_strength: 0.5`（NSFW Master）开始，固定种子并逐个小幅调整。将任一强度设为 `0` 可关闭该 LoRA 的效果，仍需保留对应模型文件。
+调试 `photo_zimage` 时，可在 `extra_params` 中从默认值 `lora1_strength: 0.45`（Amateur Photography）、`lora2_strength: 0.5`（NSFW Master）和 `lora3_strength: 0.5`（Detail Hands & Skin）开始，固定种子并逐个小幅调整。将任一强度设为 `0` 可关闭该 LoRA 的效果，仍需保留对应模型文件。`upscale_model` 与 `output_scale` 分别控制超分模型和最终缩放比例（默认 `4x-UltraSharp.pth`、`0.421875`）。
+
+### 四阶段 Pro 写实预设
+
+Pod 镜像预装 Impact-Pack、Impact-Subpack、Detail-Daemon 和 UltimateSDUpscale。Pro 工作流在基础采样中使用 Detail Daemon 调整细节，再通过 FaceDetailer 修整人脸，最后用 Ultimate SD Upscale 进行 1.5 倍分块扩散放大。
+
+| Profile 与 workflow | 默认分辨率 | 基础模型 |
+|---|---|---|
+| `photo_zimage_pro` | 960 × 1440 → 1440 × 2160 | Z-Image-Turbo FP8 AIO 与三个 LoRA |
+| `photo_chroma_pro` | 896 × 1280 → 1344 × 1920 | Chroma1-HD FP8，支持 `negative_prompt` |
+
+启动前按同名 profile 将必需模型上传到 R2 的 `models/` 下。两个预设均需 `ultralytics/bbox/face_yolov8m.pt`、`sams/sam_vit_b_01ec64.pth` 和 `upscale_models/4x-UltraSharp.pth`，Pod 启动时通过 `s5cmd` 同步。提交时可通过 `extra_params` 调整 `detail_amount`、`face_denoise`、`upscale_denoise`、`upscale_by`，以及 Z-Image 的 `lora1_strength`、`lora2_strength`、`lora3_strength`。
 
 ---
 
@@ -590,7 +601,7 @@ R2 负责存储对象，HTTPS 下载和上传由 RunPod Pod 使用其网络连�
 约束与提示：
 
 - `url` 必须是公网 HTTPS（443 端口，无内嵌用户名密码），域名解析结果必须是公网地址。
-- `category` 必须是合法 slug（字母数字开头，可含 `-`、`_`）；`filename` 需匹配 `[a-zA-Z0-9][a-zA-Z0-9_. -]{0,199}`。
+- `category` 支持 1–3 段由 `/` 分隔的 slug（例如 `ultralytics/bbox`）。每段 1–64 个字符，以字母或数字开头，可含 `-`、`_`。`filename` 需匹配 `[a-zA-Z0-9][a-zA-Z0-9_. -]{0,199}`。
 - `auth_token` 只会发送给**原始 URL 的主机**（重定向到其他域名时不会携带）；适合 Hugging Face gated 模型等需要 Bearer 的场景。
 - 单个下载默认最大 128 GiB、超时 30 分钟；大模型请确保 `container_disk_gb` 足够。
 - 如果你手动把模型上传到 R2（例如通过 Cloudflare 控制台放到 `models/checkpoints/...`），也能达到同样效果；`download_model_to_r2` 的优势是利用 RunPod 海外节点带宽和自动落盘。

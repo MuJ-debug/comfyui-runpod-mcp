@@ -175,12 +175,48 @@ class PodRuntimeTests(unittest.TestCase):
         self.assertEqual(json.loads(metadata), result)
         self.assertEqual(self.runtime.active_jobs, 0)
 
+    def test_model_download_uses_nested_category_for_local_path_and_r2_key(self):
+        storage.write_json(self.boot_file, {"status": "starting_comfyui"})
+        body = {
+            "url": "https://example.com/face_yolov8m.pt",
+            "category": "ultralytics/bbox",
+            "filename": "face_yolov8m.pt",
+        }
+        relative = "ultralytics/bbox/face_yolov8m.pt"
+        key = f"models/{relative}"
+        uploaded = {}
+
+        def write_download(_url, destination, _token, _checksum):
+            destination.write_bytes(b"detector model")
+
+        def capture_upload(source, upload_key, _content_type):
+            uploaded[upload_key] = source.read_bytes()
+
+        with (
+            patch.object(sidecar, "download", side_effect=write_download),
+            patch.object(sidecar, "upload", side_effect=capture_upload),
+            patch.object(sidecar, "comfy", return_value={"queue_running": [], "queue_pending": []}),
+        ):
+            status, _, job = self.authed("POST", "/models/download", body=body)
+            self.assertEqual((status, job["status"]), (202, "queued"))
+            self.runtime.executor.shutdown(wait=True)
+            status, _, result = self.authed("GET", f"/jobs/{job['job_id']}")
+            self.assertEqual(status, 200)
+
+        self.assertEqual(result, {
+            "kind": "model_download", "job_id": job["job_id"], "status": "completed", "model_key": key,
+        })
+        self.assertEqual((self.comfy_dir / "models" / relative).read_bytes(), b"detector model")
+        self.assertEqual(uploaded[key], b"detector model")
+
     def test_model_download_route_rejects_invalid_category_filename_and_scheme(self):
         storage.write_json(self.boot_file, {"status": "starting_comfyui"})
         original = {"url": "https://example.com/model.bin", "category": "checkpoints", "filename": "model.bin"}
         with patch.object(self.runtime, "submit") as submit:
             for changes in (
-                {"category": "../checkpoints"}, {"category": "/checkpoints"}, {"category": "models/checkpoints"},
+                {"category": "../checkpoints"}, {"category": "/checkpoints"}, {"category": "ultralytics/../etc"},
+                {"category": "ultralytics/"}, {"category": "ultralytics//bbox"}, {"category": "a/b/c/d"},
+                {"category": "ultralytics/bb.ox"}, {"category": "ultralytics/" + "x" * 65},
                 {"category": ""}, {"category": 123}, {"filename": "../secret"}, {"filename": "/etc/passwd"},
                 {"url": "file:///etc/passwd"},
             ):

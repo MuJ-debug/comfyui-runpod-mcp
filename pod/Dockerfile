@@ -12,7 +12,8 @@ COPY --from=proxy /usr/bin/caddy /usr/local/bin/caddy
 COPY pod/bootstrap.sh pod/Caddyfile pod/requirements.txt pod/sidecar.py pod/storage.py pod/model_download.py /opt/comfy-bridge/
 COPY presets/profiles/ /opt/comfy-bridge/profiles/
 RUN bash /opt/comfy-bridge/bootstrap.sh --install \
-    && s5cmd version && caddy version && python3 -m pip check \
+    && python3 -m pip check \
+    && s5cmd version && caddy version \
     && python3 -m py_compile /opt/comfy-bridge/*.py
 WORKDIR /opt/ComfyUI
 EXPOSE 8188 8189

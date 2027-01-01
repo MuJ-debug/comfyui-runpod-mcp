@@ -1,9 +1,25 @@
 {
-  "description": "Next-generation Z-Image-Turbo-AIO profile with an FP8 checkpoint containing the Qwen3-4B text encoder and VAE, paired with Amateur Photography and NSFW Master LoRAs.",
+  "description": "Z-Image-Turbo-AIO FP8 profile with Amateur Photography, NSFW Master and Detail Hands & Skin LoRAs plus the 4x-UltraSharp upscaler for the 1280x1920 -> 2160x3240 workflow.",
   "models": [
-    { "path": "checkpoints/z-image-turbo-fp8-aio.safetensors", "optional": false },
-    { "path": "loras/zit_amateur_photo.safetensors", "optional": false },
-    { "path": "loras/zit_nsfw_master.safetensors", "optional": false },
-    { "path": "loras/zit_detail_hands_skin.safetensors", "optional": true }
+    {
+      "path": "checkpoints/z-image-turbo-fp8-aio.safetensors",
+      "optional": false
+    },
+    {
+      "path": "loras/zit_amateur_photo.safetensors",
+      "optional": false
+    },
+    {
+      "path": "loras/zit_nsfw_master.safetensors",
+      "optional": false
+    },
+    {
+      "path": "loras/zit_detail_hands_skin.safetensors",
+      "optional": false
+    },
+    {
+      "path": "upscale_models/4x-UltraSharp.pth",
+      "optional": false
+    }
   ]
 }

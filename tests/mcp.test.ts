@@ -180,12 +180,16 @@ describe("Worker HTTP and MCP tools", () => {
         { name: "photo_sdxl", description: expect.any(String), source: "bundled" },
         { name: "photo_chroma", description: expect.any(String), source: "bundled" },
         { name: "photo_zimage", description: expect.any(String), source: "bundled" },
+        { name: "photo_chroma_pro", description: expect.any(String), source: "bundled" },
+        { name: "photo_zimage_pro", description: expect.any(String), source: "bundled" },
       ]) },
       profiles: { items: expect.arrayContaining([
         { name: "default", description: expect.any(String), source: "bundled" },
         { name: "photo_sdxl", description: expect.any(String), source: "bundled" },
         { name: "photo_chroma", description: expect.any(String), source: "bundled" },
         { name: "photo_zimage", description: expect.any(String), source: "bundled" },
+        { name: "photo_chroma_pro", description: expect.any(String), source: "bundled" },
+        { name: "photo_zimage_pro", description: expect.any(String), source: "bundled" },
       ]) },
     });
     await bucket.put("workflows/custom.json", JSON.stringify(workflow));
@@ -247,16 +251,22 @@ describe("Worker HTTP and MCP tools", () => {
     },
     {
       name: "photo_zimage",
-      extraParams: { lora1_strength: 0.6, lora2_strength: 0, shift: 2.5, hires_denoise: 0.2 },
+      extraParams: {
+        lora1_strength: 0.6, lora2_strength: 0, lora3_strength: 0.4, shift: 2.5,
+        output_scale: 0.5,
+      },
       expectedNodes: {
         "1": { inputs: { ckpt_name: "z-image-turbo-fp8-aio.safetensors" } },
         "2": { inputs: { strength_model: 0.6 } },
         "3": { inputs: { strength_model: 0 } },
+        "15": { inputs: { strength_model: 0.4 } },
         "4": { inputs: { shift: 2.5 } },
         "5": { inputs: { text: "Candid portrait in daylight" } },
-        "8": { inputs: { steps: 10 } },
-        "12": { inputs: { steps: 8, sampler_name: "res_multistep", denoise: 0.2 } },
-        "14": { class_type: "SaveImage", inputs: { filename_prefix: "photo_zimage" } },
+        "7": { inputs: { width: 1280, height: 1920 } },
+        "8": { inputs: { steps: 14 } },
+        "10": { inputs: { model_name: "4x-UltraSharp.pth" } },
+        "12": { inputs: { scale_by: 0.5 } },
+        "13": { class_type: "SaveImage", inputs: { filename_prefix: "photo_zimage" } },
       },
     },
   ])("submits the bundled $name workflow with overrides", async ({ name, extraParams, expectedNodes }) => {
@@ -278,6 +288,57 @@ describe("Worker HTTP and MCP tools", () => {
     })).toEqual({ job_id: generationId, status: "queued" });
     expect(bucket.get).toHaveBeenCalledWith(`workflows/${name}.json`);
     expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    {
+      name: "photo_zimage_pro", detail: 0.25, face: 0.3, upscale: 0.24,
+      extraParams: { lora1_strength: 0.6, lora2_strength: 0, lora3_strength: 0.4 },
+      defaultNodes: {
+        "2": { inputs: { strength_model: 0.4 } }, "3": { inputs: { strength_model: 0.45 } },
+        "4": { inputs: { strength_model: 0.2 } },
+      },
+      overrideNodes: {
+        "2": { inputs: { strength_model: 0.6 } }, "3": { inputs: { strength_model: 0 } },
+        "4": { inputs: { strength_model: 0.4 } },
+      },
+    },
+    { name: "photo_chroma_pro", detail: 0.3, face: 0.32, upscale: 0.25 },
+  ])("submits bundled $name with defaults and overrides", async (test) => {
+    const { bucket, success, trackPod } = fixture();
+    await trackPod();
+    const request = vi.fn<typeof fetch>(async () => Response.json({ job_id: generationId, status: "queued" }, { status: 202 }));
+    vi.stubGlobal("fetch", request);
+    const workflow = test.name;
+    const expectSubmission = (detail: number, face: number, upscale: number, scale: number, nodes: object = {}) => {
+      const [url, init] = request.mock.lastCall!;
+      expect(url).toBe(bridge + "/jobs");
+      expect(init?.method).toBe("POST");
+      expect(JSON.parse(String(init?.body))).toMatchObject({ workflow: {
+        ...nodes,
+        "11": { class_type: "DetailDaemonSamplerNode", inputs: { detail_amount: detail } },
+        "18": { class_type: "FaceDetailer", inputs: { denoise: face } },
+        "20": { class_type: "UltimateSDUpscale", inputs: { denoise: upscale, upscale_by: scale } },
+        "21": { class_type: "SaveImage", inputs: { images: ["20", 0], filename_prefix: workflow } },
+      } });
+    };
+
+    expect(await success("get_preset", { kind: "profile", name: workflow })).toMatchObject({
+      source: "bundled", content: { models: expect.arrayContaining([
+        { path: "ultralytics/bbox/face_yolov8m.pt", optional: false },
+        { path: "sams/sam_vit_b_01ec64.pth", optional: false },
+        { path: "upscale_models/4x-UltraSharp.pth", optional: false },
+      ]) },
+    });
+    expect(await success("submit_generation", { workflow })).toEqual({ job_id: generationId, status: "queued" });
+    expectSubmission(test.detail, test.face, test.upscale, 1.5, test.defaultNodes);
+    await success("submit_generation", {
+      workflow,
+      extra_params: { ...test.extraParams, detail_amount: 0.5, face_denoise: 0.4, upscale_denoise: 0.35, upscale_by: 2 },
+    });
+    expectSubmission(0.5, 0.4, 0.35, 2, test.overrideNodes);
+    expect(bucket.get).toHaveBeenCalledWith(`workflows/${workflow}.json`);
+    expect(request).toHaveBeenCalledTimes(2);
   });
 
   it("starts a pod, queues all job types and signs persisted generation outputs after termination", async () => {
@@ -535,6 +596,40 @@ describe("R2 presets and hot-loading models", () => {
     expect(request).toHaveBeenLastCalledWith(bridge + "/models/download", expect.objectContaining({
       method: "POST", body: JSON.stringify(download), headers: expect.objectContaining({ Authorization: "Bearer bridge-token" }),
     }));
+  });
+
+  it.each(["ultralytics/bbox", "ultralytics/bbox/portraits"])(
+    "queues and registers a download in category %s", async (category) => {
+      const { bucket, success, trackPod } = fixture();
+      await trackPod();
+      const request = vi.fn<typeof fetch>(async () => Response.json({ job_id: downloadId, status: "queued" }, { status: 202 }));
+      vi.stubGlobal("fetch", request);
+      const download = { url: "https://models.example/face_yolov8m.pt", category, filename: "face_yolov8m.pt" };
+      expect(await success("download_model_to_r2", { ...download, add_to_profile: "detectors" }))
+        .toEqual({ job_id: downloadId, status: "queued" });
+      expect(request).toHaveBeenCalledWith(bridge + "/models/download", expect.objectContaining({
+        method: "POST", body: JSON.stringify(download),
+      }));
+      expect(await (await bucket.get("profiles/detectors.json"))?.json()).toEqual({
+        models: [{ path: `${category}/face_yolov8m.pt`, optional: false }],
+      });
+    },
+  );
+
+  it("rejects unsafe model categories before sending a download to the Pod", async () => {
+    const { failure, trackPod } = fixture();
+    await trackPod();
+    const request = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", request);
+    for (const category of [
+      "ultralytics/../etc", "/ultralytics", "ultralytics/", "ultralytics//bbox", "a/b/c/d",
+      "ultralytics/bb.ox", "ultralytics/bbox\n", `ultralytics/${"x".repeat(65)}`,
+    ]) {
+      expect(await failure("download_model_to_r2", {
+        url: "https://models.example/model.pt", category, filename: "model.pt",
+      })).toMatch(/category/);
+    }
+    expect(request).not.toHaveBeenCalled();
   });
 
   it("preserves concurrent profile edits and skips registration if the Pod rejects the download", async () => {

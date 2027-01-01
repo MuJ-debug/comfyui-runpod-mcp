@@ -32,6 +32,7 @@ MAX_FINISHED_JOBS = 128
 MAX_OUTPUTS = 500
 GENERATION_TIMEOUT = 4 * 3600
 JOB_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+MODEL_CATEGORY = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}(?:/[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}){0,2}")
 OUTPUT_TYPES = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp",
     ".gif": "image/gif", ".avif": "image/avif", ".bmp": "image/bmp", ".tif": "image/tiff",
@@ -487,7 +488,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RequestError(503, "Wait for the initial profile sync to finish.")
                 parse_url(body.get("url"))
                 category, filename = body.get("category"), body.get("filename")
-                if not isinstance(category, str) or not SLUG.fullmatch(category) or (
+                if not isinstance(category, str) or not MODEL_CATEGORY.fullmatch(category) or (
                     not isinstance(filename, str) or not MODEL_FILENAME.fullmatch(filename)
                 ):
                     raise RequestError(400, "Invalid model category or filename.")

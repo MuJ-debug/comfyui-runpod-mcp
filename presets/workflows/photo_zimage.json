@@ -1,62 +1,123 @@
 {
-  "description": "Photorealistic Z-Image-Turbo-AIO workflow with two model-only LoRAs and a 1.5x high-resolution refinement pass using native ComfyUI nodes.",
+  "description": "Photorealistic Z-Image-Turbo-AIO workflow with three model-only LoRAs (Amateur Photo, NSFW Master, Detail Hands & Skin), 1280x1920 base generation, 4x-UltraSharp 4x upscale, and Lanczos downscale to 2160x3240.",
   "defaults": {
     "prompt": "A candid street photograph of an adult cyclist fastening a helmet beside a neighborhood bakery on an overcast morning. A damp jacket, wet pavement, and soft reflections in the shop window give the scene the look of an everyday phone photo.",
-    "width": 832,
-    "height": 1216,
+    "width": 1280,
+    "height": 1920,
     "batch_size": 1,
     "seed": 1,
-    "steps": 10,
+    "steps": 14,
     "cfg": 1,
     "checkpoint_name": "z-image-turbo-fp8-aio.safetensors",
     "lora1_name": "zit_amateur_photo.safetensors",
     "lora1_strength": 0.45,
     "lora2_name": "zit_nsfw_master.safetensors",
     "lora2_strength": 0.5,
+    "lora3_name": "zit_detail_hands_skin.safetensors",
+    "lora3_strength": 0.5,
     "shift": 3,
     "sampler_name": "euler_ancestral",
     "scheduler": "beta",
-    "hires_scale_by": 1.5,
-    "hires_steps": 8,
-    "hires_sampler": "res_multistep",
-    "hires_denoise": 0.3
+    "upscale_model": "4x-UltraSharp.pth",
+    "output_scale": 0.421875,
+    "output_prefix": "photo_zimage"
   },
   "workflow": {
     "1": {
       "class_type": "CheckpointLoaderSimple",
-      "inputs": { "ckpt_name": "{{checkpoint_name}}" }
+      "inputs": {
+        "ckpt_name": "{{checkpoint_name}}"
+      }
     },
     "2": {
       "class_type": "LoraLoaderModelOnly",
-      "inputs": { "model": ["1", 0], "lora_name": "{{lora1_name}}", "strength_model": "{{lora1_strength}}" }
+      "inputs": {
+        "model": [
+          "1",
+          0
+        ],
+        "lora_name": "{{lora1_name}}",
+        "strength_model": "{{lora1_strength}}"
+      }
     },
     "3": {
       "class_type": "LoraLoaderModelOnly",
-      "inputs": { "model": ["2", 0], "lora_name": "{{lora2_name}}", "strength_model": "{{lora2_strength}}" }
+      "inputs": {
+        "model": [
+          "2",
+          0
+        ],
+        "lora_name": "{{lora2_name}}",
+        "strength_model": "{{lora2_strength}}"
+      }
+    },
+    "15": {
+      "class_type": "LoraLoaderModelOnly",
+      "inputs": {
+        "model": [
+          "3",
+          0
+        ],
+        "lora_name": "{{lora3_name}}",
+        "strength_model": "{{lora3_strength}}"
+      }
     },
     "4": {
       "class_type": "ModelSamplingAuraFlow",
-      "inputs": { "model": ["3", 0], "shift": "{{shift}}" }
+      "inputs": {
+        "model": [
+          "15",
+          0
+        ],
+        "shift": "{{shift}}"
+      }
     },
     "5": {
       "class_type": "CLIPTextEncode",
-      "inputs": { "clip": ["1", 1], "text": "{{prompt}}" }
+      "inputs": {
+        "clip": [
+          "1",
+          1
+        ],
+        "text": "{{prompt}}"
+      }
     },
     "6": {
       "class_type": "ConditioningZeroOut",
-      "inputs": { "conditioning": ["5", 0] }
+      "inputs": {
+        "conditioning": [
+          "5",
+          0
+        ]
+      }
     },
     "7": {
       "class_type": "EmptyLatentImage",
-      "inputs": { "width": "{{width}}", "height": "{{height}}", "batch_size": "{{batch_size}}" }
+      "inputs": {
+        "width": "{{width}}",
+        "height": "{{height}}",
+        "batch_size": "{{batch_size}}"
+      }
     },
     "8": {
       "class_type": "KSampler",
       "inputs": {
-        "model": ["4", 0],
-        "positive": ["5", 0],
-        "negative": ["6", 0],
-        "latent_image": ["7", 0],
+        "model": [
+          "4",
+          0
+        ],
+        "positive": [
+          "5",
+          0
+        ],
+        "negative": [
+          "6",
+          0
+        ],
+        "latent_image": [
+          "7",
+          0
+        ],
         "seed": "{{seed}}",
         "steps": "{{steps}}",
         "cfg": "{{cfg}}",
@@ -67,38 +128,56 @@
     },
     "9": {
       "class_type": "VAEDecode",
-      "inputs": { "samples": ["8", 0], "vae": ["1", 2] }
+      "inputs": {
+        "samples": [
+          "8",
+          0
+        ],
+        "vae": [
+          "1",
+          2
+        ]
+      }
     },
     "10": {
-      "class_type": "ImageScaleBy",
-      "inputs": { "image": ["9", 0], "upscale_method": "lanczos", "scale_by": "{{hires_scale_by}}" }
+      "class_type": "UpscaleModelLoader",
+      "inputs": {
+        "model_name": "{{upscale_model}}"
+      }
     },
     "11": {
-      "class_type": "VAEEncode",
-      "inputs": { "pixels": ["10", 0], "vae": ["1", 2] }
+      "class_type": "ImageUpscaleWithModel",
+      "inputs": {
+        "upscale_model": [
+          "10",
+          0
+        ],
+        "image": [
+          "9",
+          0
+        ]
+      }
     },
     "12": {
-      "class_type": "KSampler",
+      "class_type": "ImageScaleBy",
       "inputs": {
-        "model": ["4", 0],
-        "positive": ["5", 0],
-        "negative": ["6", 0],
-        "latent_image": ["11", 0],
-        "seed": "{{seed}}",
-        "steps": "{{hires_steps}}",
-        "cfg": "{{cfg}}",
-        "sampler_name": "{{hires_sampler}}",
-        "scheduler": "{{scheduler}}",
-        "denoise": "{{hires_denoise}}"
+        "image": [
+          "11",
+          0
+        ],
+        "upscale_method": "lanczos",
+        "scale_by": "{{output_scale}}"
       }
     },
     "13": {
-      "class_type": "VAEDecode",
-      "inputs": { "samples": ["12", 0], "vae": ["1", 2] }
-    },
-    "14": {
       "class_type": "SaveImage",
-      "inputs": { "images": ["13", 0], "filename_prefix": "photo_zimage" }
+      "inputs": {
+        "images": [
+          "12",
+          0
+        ],
+        "filename_prefix": "{{output_prefix}}"
+      }
     }
   }
 }

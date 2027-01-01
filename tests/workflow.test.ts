@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import photoSdxl from "../presets/workflows/photo_sdxl.json";
 import photoChroma from "../presets/workflows/photo_chroma.json";
+import photoChromaPro from "../presets/workflows/photo_chroma_pro.json";
 import photoZimage from "../presets/workflows/photo_zimage.json";
+import photoZimagePro from "../presets/workflows/photo_zimage_pro.json";
 import { patchWorkflow } from "../src/workflow";
 
 describe("photo_sdxl preset", () => {
@@ -88,8 +90,7 @@ describe("photo_chroma preset", () => {
 });
 
 describe("photo_zimage preset", () => {
-  it("patches defaults and wires both LoRAs and both sampling passes", () => {
-    const conditioning = { model: ["4", 0], positive: ["5", 0], negative: ["6", 0], seed: 1, cfg: 1, scheduler: "beta" };
+  it("patches defaults and wires three LoRAs, 4x upscale and downscale", () => {
     expect(patchWorkflow(photoZimage)).toEqual({
       "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "z-image-turbo-fp8-aio.safetensors" } },
       "2": { class_type: "LoraLoaderModelOnly", inputs: {
@@ -98,34 +99,44 @@ describe("photo_zimage preset", () => {
       "3": { class_type: "LoraLoaderModelOnly", inputs: {
         model: ["2", 0], lora_name: "zit_nsfw_master.safetensors", strength_model: 0.5,
       } },
-      "4": { class_type: "ModelSamplingAuraFlow", inputs: { model: ["3", 0], shift: 3 } },
+      "15": { class_type: "LoraLoaderModelOnly", inputs: {
+        model: ["3", 0], lora_name: "zit_detail_hands_skin.safetensors", strength_model: 0.5,
+      } },
+      "4": { class_type: "ModelSamplingAuraFlow", inputs: { model: ["15", 0], shift: 3 } },
       "5": { class_type: "CLIPTextEncode", inputs: { clip: ["1", 1], text: photoZimage.defaults.prompt } },
       "6": { class_type: "ConditioningZeroOut", inputs: { conditioning: ["5", 0] } },
-      "7": { class_type: "EmptyLatentImage", inputs: { width: 832, height: 1216, batch_size: 1 } },
+      "7": { class_type: "EmptyLatentImage", inputs: { width: 1280, height: 1920, batch_size: 1 } },
       "8": { class_type: "KSampler", inputs: {
-        ...conditioning, latent_image: ["7", 0], steps: 10, sampler_name: "euler_ancestral", denoise: 1,
+        model: ["4", 0], positive: ["5", 0], negative: ["6", 0], latent_image: ["7", 0],
+        seed: 1, cfg: 1, sampler_name: "euler_ancestral", scheduler: "beta", steps: 14, denoise: 1,
       } },
       "9": { class_type: "VAEDecode", inputs: { samples: ["8", 0], vae: ["1", 2] } },
-      "10": { class_type: "ImageScaleBy", inputs: { image: ["9", 0], upscale_method: "lanczos", scale_by: 1.5 } },
-      "11": { class_type: "VAEEncode", inputs: { pixels: ["10", 0], vae: ["1", 2] } },
-      "12": { class_type: "KSampler", inputs: {
-        ...conditioning, latent_image: ["11", 0], steps: 8, sampler_name: "res_multistep", denoise: 0.3,
+      "10": { class_type: "UpscaleModelLoader", inputs: { model_name: "4x-UltraSharp.pth" } },
+      "11": { class_type: "ImageUpscaleWithModel", inputs: {
+        upscale_model: ["10", 0], image: ["9", 0],
       } },
-      "13": { class_type: "VAEDecode", inputs: { samples: ["12", 0], vae: ["1", 2] } },
-      "14": { class_type: "SaveImage", inputs: { images: ["13", 0], filename_prefix: "photo_zimage" } },
+      "12": { class_type: "ImageScaleBy", inputs: {
+        image: ["11", 0], upscale_method: "lanczos", scale_by: 0.421875,
+      } },
+      "13": { class_type: "SaveImage", inputs: { images: ["12", 0], filename_prefix: "photo_zimage" } },
     });
   });
 
-  it("applies LoRA strengths, shift and refinement overrides", () => {
+  it("applies LoRA strengths, shift and upscale overrides", () => {
     expect(patchWorkflow(photoZimage, {
       seed: 42,
-      extra_params: { lora1_strength: 0.6, lora2_strength: 0, shift: 2.5, hires_denoise: 0.2 },
+      extra_params: {
+        lora1_strength: 0.6, lora2_strength: 0, lora3_strength: 0.4, shift: 2.5,
+        output_scale: 0.5, upscale_model: "another-4x.pth",
+      },
     })).toMatchObject({
       "2": { inputs: { strength_model: 0.6 } },
       "3": { inputs: { strength_model: 0 } },
+      "15": { inputs: { strength_model: 0.4 } },
       "4": { inputs: { shift: 2.5 } },
       "8": { inputs: { seed: 42, denoise: 1 } },
-      "12": { inputs: { seed: 42, denoise: 0.2 } },
+      "10": { inputs: { model_name: "another-4x.pth" } },
+      "12": { inputs: { scale_by: 0.5 } },
     });
   });
 
@@ -134,6 +145,95 @@ describe("photo_zimage preset", () => {
     expect(new Set(Array.from(placeholders, ([, key]) => key))).toEqual(new Set(Object.keys(photoZimage.defaults)));
     expect(() => patchWorkflow(photoZimage, { negative_prompt: "blurry" }))
       .toThrow('Workflow does not declare parameter "negative_prompt".');
+  });
+});
+
+describe("Pro photo presets", () => {
+  const proPresets = [
+    {
+      name: "photo_zimage_pro", preset: photoZimagePro, clip: ["1", 1], vae: ["1", 2],
+      width: 960, height: 1440, latentClass: "EmptyLatentImage", baseCfg: 1,
+      sampler: "res_multistep", scheduler: "BasicScheduler", schedule: { steps: 10, scheduler: "beta", denoise: 1 },
+      detail: 0.25, faceDenoise: 0.3, faceSteps: 8, refinementCfg: 1, upscaleDenoise: 0.24, upscaleSteps: 7,
+    },
+    {
+      name: "photo_chroma_pro", preset: photoChromaPro, clip: ["3", 0], vae: ["4", 0],
+      width: 896, height: 1280, latentClass: "EmptySD3LatentImage", baseCfg: 3.8,
+      sampler: "euler", scheduler: "BetaSamplingScheduler", schedule: { steps: 28, alpha: 0.45, beta: 0.45 },
+      detail: 0.3, faceDenoise: 0.32, faceSteps: 16, refinementCfg: 3.5, upscaleDenoise: 0.25, upscaleSteps: 14,
+    },
+  ];
+
+  it.each(proPresets)("patches defaults and connects all stages for $name", (test) => {
+    const conditioning = { model: ["5", 0], positive: ["6", 0], negative: ["7", 0] };
+    const refinement = { ...conditioning, vae: test.vae, seed: 1, cfg: test.refinementCfg,
+      sampler_name: test.sampler, scheduler: "beta" };
+    const graph = patchWorkflow(test.preset);
+    expect(JSON.stringify(graph)).not.toContain("{{");
+    expect(graph).toMatchObject({
+      "6": { class_type: "CLIPTextEncode", inputs: { clip: test.clip, text: test.preset.defaults.prompt } },
+      "8": { class_type: test.latentClass, inputs: { width: test.width, height: test.height, batch_size: 1 } },
+      "9": { class_type: "CFGGuider", inputs: { ...conditioning, cfg: test.baseCfg } },
+      "10": { class_type: "KSamplerSelect", inputs: { sampler_name: test.sampler } },
+      "11": { class_type: "DetailDaemonSamplerNode", inputs: {
+        sampler: ["10", 0], detail_amount: test.detail, start: 0.15, end: 0.75, bias: 0.5, exponent: 1,
+        start_offset: 0, end_offset: 0, fade: 0, smooth: true, cfg_scale_override: 0,
+      } },
+      "12": { class_type: test.scheduler, inputs: { model: ["5", 0], ...test.schedule } },
+      "13": { class_type: "RandomNoise", inputs: { noise_seed: 1 } },
+      "14": { class_type: "SamplerCustomAdvanced", inputs: {
+        noise: ["13", 0], guider: ["9", 0], sampler: ["11", 0], sigmas: ["12", 0], latent_image: ["8", 0],
+      } },
+      "15": { class_type: "VAEDecode", inputs: { samples: ["14", 0], vae: test.vae } },
+      "16": { class_type: "UltralyticsDetectorProvider", inputs: { model_name: "bbox/face_yolov8m.pt" } },
+      "17": { class_type: "SAMLoader", inputs: { model_name: "sam_vit_b_01ec64.pth", device_mode: "AUTO" } },
+      "18": { class_type: "FaceDetailer", inputs: {
+        ...refinement, image: ["15", 0], clip: test.clip, bbox_detector: ["16", 0], sam_model_opt: ["17", 0],
+        steps: test.faceSteps, denoise: test.faceDenoise, guide_size: 768, sam_mask_hint_use_negative: "False",
+      } },
+      "19": { class_type: "UpscaleModelLoader", inputs: { model_name: "4x-UltraSharp.pth" } },
+      "20": { class_type: "UltimateSDUpscale", inputs: {
+        ...refinement, image: ["18", 0], upscale_model: ["19", 0], upscale_by: 1.5,
+        steps: test.upscaleSteps, denoise: test.upscaleDenoise, tile_width: 1024, tile_height: 1024,
+        mode_type: "Chess", seam_fix_mode: "Band Pass", seam_fix_denoise: 0.22, batch_size: 1,
+      } },
+      "21": { class_type: "SaveImage", inputs: { images: ["20", 0], filename_prefix: test.name } },
+    });
+  });
+
+  it.each(proPresets)("applies stage overrides for $name", ({ preset }) => {
+    expect(patchWorkflow(preset, {
+      seed: 42, extra_params: { detail_amount: 0, face_denoise: 0.4, upscale_denoise: 0.35, upscale_by: 2 },
+    })).toMatchObject({
+      "11": { inputs: { detail_amount: 0 } },
+      "13": { inputs: { noise_seed: 42 } },
+      "18": { inputs: { seed: 42, denoise: 0.4 } },
+      "20": { inputs: { seed: 42, denoise: 0.35, upscale_by: 2 } },
+    });
+  });
+
+  it("chains the Z-Image LoRAs and accepts individual strength overrides", () => {
+    expect(patchWorkflow(photoZimagePro)).toMatchObject({
+      "1": { class_type: "CheckpointLoaderSimple", inputs: { ckpt_name: "z-image-turbo-fp8-aio.safetensors" } },
+      "2": { class_type: "LoraLoaderModelOnly", inputs: {
+        model: ["1", 0], lora_name: "zit_amateur_photo.safetensors", strength_model: 0.4,
+      } },
+      "3": { class_type: "LoraLoaderModelOnly", inputs: {
+        model: ["2", 0], lora_name: "zit_nsfw_master.safetensors", strength_model: 0.45,
+      } },
+      "4": { class_type: "LoraLoaderModelOnly", inputs: {
+        model: ["3", 0], lora_name: "zit_detail_hands_skin.safetensors", strength_model: 0.2,
+      } },
+      "5": { class_type: "ModelSamplingAuraFlow", inputs: { model: ["4", 0], shift: 3 } },
+      "7": { class_type: "ConditioningZeroOut", inputs: { conditioning: ["6", 0] } },
+    });
+    expect(patchWorkflow(photoZimagePro, {
+      extra_params: { lora1_strength: 0.6, lora2_strength: 0, lora3_strength: 0.35 },
+    })).toMatchObject({
+      "2": { inputs: { strength_model: 0.6 } },
+      "3": { inputs: { strength_model: 0 } },
+      "4": { inputs: { strength_model: 0.35 } },
+    });
   });
 });
 

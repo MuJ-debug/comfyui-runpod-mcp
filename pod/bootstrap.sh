@@ -28,12 +28,32 @@ install_s5cmd() (
   install -m 0755 s5cmd /usr/local/bin/s5cmd
 )
 
-install_comfyui() {
+install_comfyui() (
   if [[ ! -f "$COMFY_DIR/main.py" ]]; then
     timeout 600 git clone --depth 1 --branch "$COMFYUI_REF" https://github.com/Comfy-Org/ComfyUI.git "$COMFY_DIR"
-    local constraints
-    constraints="$(mktemp)"
-    python3 - "$constraints" <<'PY'
+  fi
+  local custom_nodes="$COMFY_DIR/custom_nodes"
+  mkdir -p "$custom_nodes" "$COMFY_DIR/models/ultralytics/"{bbox,segm} "$COMFY_DIR/models/sams"
+  # The Impact installers honor this marker. The Pod syncs model weights from R2.
+  touch "$custom_nodes/skip_download_model"
+
+  if [[ ! -d "$custom_nodes/ComfyUI-Impact-Pack" ]]; then
+    timeout 600 git clone --depth 1 --branch Main https://github.com/ltdrdata/ComfyUI-Impact-Pack.git "$custom_nodes/ComfyUI-Impact-Pack"
+  fi
+  if [[ ! -d "$custom_nodes/ComfyUI-Impact-Subpack" ]]; then
+    timeout 600 git clone --depth 1 --branch main https://github.com/ltdrdata/ComfyUI-Impact-Subpack.git "$custom_nodes/ComfyUI-Impact-Subpack"
+  fi
+  if [[ ! -d "$custom_nodes/ComfyUI-Detail-Daemon" ]]; then
+    timeout 600 git clone --depth 1 --branch main https://github.com/Jonseed/ComfyUI-Detail-Daemon.git "$custom_nodes/ComfyUI-Detail-Daemon"
+  fi
+  if [[ ! -d "$custom_nodes/ComfyUI_UltimateSDUpscale" ]]; then
+    timeout 600 git clone --depth 1 --recursive https://github.com/ssitu/ComfyUI_UltimateSDUpscale.git "$custom_nodes/ComfyUI_UltimateSDUpscale"
+  fi
+
+  local constraints pack
+  constraints="$(mktemp)"
+  trap 'rm -f -- "$constraints"' EXIT
+  python3 - "$constraints" <<'PY'
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 import sys
@@ -45,16 +65,19 @@ for name in ("torch", "torchvision", "torchaudio"):
         pass
 Path(sys.argv[1]).write_text("\n".join(versions) + "\n")
 PY
-    timeout 1200 python3 -m pip install --no-cache-dir -c "$constraints" \
-      -r "$COMFY_DIR/requirements.txt" -r "$runtime_dir/requirements.txt"
-    if [[ -f "$COMFY_DIR/manager_requirements.txt" ]]; then
-      timeout 1200 python3 -m pip install --no-cache-dir -c "$constraints" -r "$COMFY_DIR/manager_requirements.txt"
-    else
-      timeout 1200 python3 -m pip install --no-cache-dir -c "$constraints" "comfyui-manager==4.2.2"
-    fi
-    rm -f "$constraints"
+  local requirements=(-r "$COMFY_DIR/requirements.txt" -r "$runtime_dir/requirements.txt")
+  if [[ -f "$COMFY_DIR/manager_requirements.txt" ]]; then
+    requirements+=(-r "$COMFY_DIR/manager_requirements.txt")
+  else
+    requirements+=("comfyui-manager==4.2.2")
   fi
-}
+  for pack in ComfyUI-Impact-Pack ComfyUI-Impact-Subpack ComfyUI-Detail-Daemon ComfyUI_UltimateSDUpscale; do
+    if [[ -f "$custom_nodes/$pack/requirements.txt" ]]; then
+      requirements+=(-r "$custom_nodes/$pack/requirements.txt")
+    fi
+  done
+  timeout 1200 python3 -m pip install --no-cache-dir -c "$constraints" "${requirements[@]}"
+)
 
 if [[ "${1:-}" == --install ]]; then
   install_s5cmd
@@ -106,7 +129,7 @@ done
 command -v caddy >/dev/null
 command -v htpasswd >/dev/null
 install_s5cmd
-install_comfyui
+if [[ ! -f "$COMFY_DIR/main.py" ]]; then install_comfyui; fi
 
 state syncing_models
 timeout "${BOOT_TIMEOUT_MINUTES:-60}m" env PYTHONPATH="$runtime_dir" python3 - "${COMFY_PROFILE:-default}" "$runtime_dir/profiles" <<'PY'
