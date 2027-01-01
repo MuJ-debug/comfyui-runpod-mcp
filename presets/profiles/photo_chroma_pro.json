@@ -1,11 +1,15 @@
 {
-  "description": "Models for the Chroma1-HD Pro workflow, including the FP8 diffusion and text encoder weights, AE VAE, face detection, SAM masking, and 4x-UltraSharp.",
+  "description": "Models for Chroma1-HD FP8 Pro with face, hand and anatomy detectors, SAM, and 4x-UltraSharp.",
   "models": [
     { "path": "diffusion_models/Chroma1-HD-fp8mixed.safetensors", "optional": false },
     { "path": "text_encoders/t5xxl_fp8_e4m3fn_scaled.safetensors", "optional": false },
     { "path": "vae/ae.safetensors", "optional": false },
     { "path": "upscale_models/4x-UltraSharp.pth", "optional": false },
     { "path": "ultralytics/bbox/face_yolov8m.pt", "optional": false },
-    { "path": "sams/sam_vit_b_01ec64.pth", "optional": false }
+    { "path": "sams/sam_vit_b_01ec64.pth", "optional": false },
+    { "path": "ultralytics/bbox/hand_yolov8s.pt", "optional": false },
+    { "path": "ultralytics/bbox/female_breast-v4.2.pt", "optional": false },
+    { "path": "ultralytics/bbox/vagina-v3.2.pt", "optional": false },
+    { "path": "ultralytics/bbox/penis.pt", "optional": false }
   ]
 }

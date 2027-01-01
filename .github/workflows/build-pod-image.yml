@@ -33,9 +33,11 @@ jobs:
           npm test
       - name: Validate pod sources
         run: |
+          python3 -m pip install -r pod/requirements.txt
           bash -n pod/bootstrap.sh
           python3 -m py_compile pod/*.py
           python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s pod/tests -v
       - name: Free disk for CUDA image layers
         run: |
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc

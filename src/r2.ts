@@ -5,7 +5,8 @@ export interface Bucket {
     etag: string;
     json(): Promise<unknown>;
   } | null>;
-  put(key: string, value: string, options?: {
+  head(key: string): Promise<{ size: number } | null>;
+  put(key: string, value: string | Uint8Array, options?: {
     onlyIf?: Headers;
     httpMetadata?: { contentType: string };
   }): Promise<{ etag: string } | null>;

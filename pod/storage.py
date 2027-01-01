@@ -57,16 +57,19 @@ def s3(key):
     return f"s3://{bucket}/{key}"
 
 
-def transfer(args, timeout=1800, allow_missing=False):
+def transfer(args, timeout=1800, allow_missing=False, max_bytes=None):
     # Supply only the credentials needed by the S3 client.
     env = {name: os.environ[name] for name in ("PATH", "SSL_CERT_FILE", "SSL_CERT_DIR") if name in os.environ}
     env.update(AWS_ACCESS_KEY_ID=os.environ["R2_ACCESS_KEY_ID"],
                AWS_SECRET_ACCESS_KEY=os.environ["R2_SECRET_ACCESS_KEY"],
                AWS_REGION="auto", AWS_DEFAULT_REGION="auto", AWS_EC2_METADATA_DISABLED="true")
+    command = ["s5cmd", "--endpoint-url", os.environ["R2_ENDPOINT"], "--retry-count", "3", *args]
+    if max_bytes is not None:
+        # Limit the child process and its temporary download file, including a replaced R2 object.
+        command = ["prlimit", f"--fsize={max_bytes}:{max_bytes}", "--", *command]
     try:
         result = subprocess.run(
-            ["s5cmd", "--endpoint-url", os.environ["R2_ENDPOINT"], "--retry-count", "3", *args],
-            env=env, capture_output=True, timeout=timeout, check=False,
+            command, env=env, capture_output=True, timeout=timeout, check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
         raise JobError("R2 transfer timed out or s5cmd is unavailable.") from error
@@ -74,13 +77,16 @@ def transfer(args, timeout=1800, allow_missing=False):
         message = result.stderr + result.stdout
         if allow_missing and re.search(rb"NoSuchKey|NotFound|given object not found|specified key does not exist|status code: 404", message, re.I):
             return False
+        if max_bytes is not None and re.search(rb"file size limit exceeded|SIGXFSZ", message, re.I):
+            raise JobError("R2 object exceeds the download size limit.")
         raise JobError("R2 transfer failed. Check bucket access, pod disk space, and s5cmd configuration.")
     return True
 
 
-def copy_from_r2(key, destination, *, optional=False):
+def copy_from_r2(key, destination, *, optional=False, timeout=1800, max_bytes=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
-    return transfer(["cp", "--raw", s3(key), str(destination)], allow_missing=optional)
+    return transfer(["cp", "--raw", s3(key), str(destination)], allow_missing=optional,
+                    timeout=timeout, max_bytes=max_bytes)
 
 
 def upload(source, key, content_type=None):

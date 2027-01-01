@@ -28,12 +28,27 @@ install_s5cmd() (
   install -m 0755 s5cmd /usr/local/bin/s5cmd
 )
 
+cache_dwpose_weight() (
+  local cache="$1" repo="$2" revision="$3" filename="$4" checksum="$5" target temporary
+  target="$cache/$repo/$filename"
+  mkdir -p "$(dirname -- "$target")"
+  if [[ -f "$target" ]] && printf '%s  %s\n' "$checksum" "$target" | sha256sum -c --status; then
+    exit 0
+  fi
+  temporary="$(mktemp "${target}.part.XXXXXX")"
+  trap 'rm -f -- "$temporary"' EXIT
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-max-time 600 \
+    --connect-timeout 15 --max-time 300 -o "$temporary" "https://huggingface.co/$repo/resolve/$revision/$filename"
+  printf '%s  %s\n' "$checksum" "$temporary" | sha256sum -c -
+  mv -f -- "$temporary" "$target"
+)
+
 install_comfyui() (
   if [[ ! -f "$COMFY_DIR/main.py" ]]; then
     timeout 600 git clone --depth 1 --branch "$COMFYUI_REF" https://github.com/Comfy-Org/ComfyUI.git "$COMFY_DIR"
   fi
   local custom_nodes="$COMFY_DIR/custom_nodes"
-  mkdir -p "$custom_nodes" "$COMFY_DIR/models/ultralytics/"{bbox,segm} "$COMFY_DIR/models/sams"
+  mkdir -p "$custom_nodes" "$COMFY_DIR/models/ultralytics/"{bbox,segm} "$COMFY_DIR/models/"{sams,model_patches}
   # The Impact installers honor this marker. The Pod syncs model weights from R2.
   touch "$custom_nodes/skip_download_model"
 
@@ -49,10 +64,14 @@ install_comfyui() (
   if [[ ! -d "$custom_nodes/ComfyUI_UltimateSDUpscale" ]]; then
     timeout 600 git clone --depth 1 --recursive https://github.com/ssitu/ComfyUI_UltimateSDUpscale.git "$custom_nodes/ComfyUI_UltimateSDUpscale"
   fi
+  if [[ ! -d "$custom_nodes/comfyui_controlnet_aux" ]]; then
+    timeout 600 git clone --depth 1 --branch main https://github.com/Fannovel16/comfyui_controlnet_aux.git "$custom_nodes/comfyui_controlnet_aux"
+  fi
 
-  local constraints pack
-  constraints="$(mktemp)"
-  trap 'rm -f -- "$constraints"' EXIT
+  local scratch constraints pack
+  scratch="$(mktemp -d)"
+  constraints="$scratch/constraints.txt"
+  trap 'rm -rf -- "$scratch"' EXIT
   python3 - "$constraints" <<'PY'
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
@@ -71,12 +90,28 @@ PY
   else
     requirements+=("comfyui-manager==4.2.2")
   fi
-  for pack in ComfyUI-Impact-Pack ComfyUI-Impact-Subpack ComfyUI-Detail-Daemon ComfyUI_UltimateSDUpscale; do
+  for pack in ComfyUI-Impact-Pack ComfyUI-Impact-Subpack ComfyUI-Detail-Daemon ComfyUI_UltimateSDUpscale comfyui_controlnet_aux; do
     if [[ -f "$custom_nodes/$pack/requirements.txt" ]]; then
-      requirements+=(-r "$custom_nodes/$pack/requirements.txt")
+      # Keep the CUDA packages from the base image and a single cv2 wheel.
+      # MediaPipe-specific preprocessors are optional and pull in opencv-contrib-python.
+      sed -E '/^[[:space:]]*(torch|torchvision|torchaudio|opencv-python|mediapipe|ultralytics)([[:space:];<=>!~#]|$)/Id' \
+        "$custom_nodes/$pack/requirements.txt" > "$scratch/$pack.txt"
+      requirements+=(-r "$scratch/$pack.txt")
     fi
   done
+  # This official Ultralytics distribution imports as ultralytics and depends on
+  # opencv-python-headless. CPU ONNX Runtime satisfies aux's startup check.
+  requirements+=("ultralytics-opencv-headless==8.4.271" "opencv-python-headless" "onnxruntime")
   timeout 1200 python3 -m pip install --no-cache-dir -c "$constraints" "${requirements[@]}"
+
+  # DWPreprocessor uses PyTorch CUDA for these TorchScript models. Precache just
+  # these two files (~337 MiB total), checked against the published SHA-256,
+  # in aux's default ckpts/<repo>/<filename> layout without a second HF cache.
+  local dwpose_cache="$custom_nodes/comfyui_controlnet_aux/ckpts"
+  cache_dwpose_weight "$dwpose_cache" hr16/yolox-onnx main yolox_l.torchscript.pt \
+    80bc14b13c260c24b3014cd42c02994bf52296ab8fa2d80a60b6afe08c93ef42
+  cache_dwpose_weight "$dwpose_cache" hr16/DWPose-TorchScript-BatchSize5 359d662a9b33b73f6d0f21732baf8845f17bb4be \
+    dw-ll_ucoco_384_bs5.torchscript.pt d86a0b2b59fddc0901a7076e9f59c9f8602602133ed72511c693fd11eea23d91
 )
 
 if [[ "${1:-}" == --install ]]; then

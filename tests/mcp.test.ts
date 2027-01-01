@@ -3,6 +3,7 @@ import worker from "../src/index";
 import type { Env } from "../src/config";
 import { Lifecycle } from "../src/lifecycle";
 import type { Bucket } from "../src/r2";
+import { MAX_STAGED_IMAGE_BYTES, MAX_UPLOAD_IMAGE_BYTES } from "../src/input-images";
 
 const endpoint = "https://worker.example/mcp";
 const provider = "https://api.runpod.io/v2/pods";
@@ -17,23 +18,27 @@ const resultKey = `jobs/${generationId}.json`;
 const activePod = { pod_id: "test-pod", gpu_type: "test-gpu", profile: "default", name: "test", bridge_token: "bridge-token" };
 
 function fakeBucket() {
-  const objects = new Map<string, { text: string; etag: string }>();
+  const objects = new Map<string, { data: Uint8Array; etag: string }>();
   let revision = 0;
   return {
     get: vi.fn<Bucket["get"]>(async (key) => {
       const object = objects.get(key);
       return object ? {
-        size: new TextEncoder().encode(object.text).byteLength, etag: object.etag,
-        json: async () => JSON.parse(object.text),
+        size: object.data.byteLength, etag: object.etag,
+        json: async () => JSON.parse(new TextDecoder().decode(object.data)),
       } : null;
     }),
-    put: vi.fn<Bucket["put"]>(async (key, text, options) => {
+    head: vi.fn<Bucket["head"]>(async (key) => {
+      const object = objects.get(key);
+      return object ? { size: object.data.byteLength } : null;
+    }),
+    put: vi.fn<Bucket["put"]>(async (key, value, options) => {
       const current = objects.get(key);
       const ifMatch = options?.onlyIf?.get("If-Match");
       if ((options?.onlyIf?.get("If-None-Match") === "*" && current) ||
           (ifMatch && ifMatch !== `"${current?.etag}"`)) return null;
       const etag = String(++revision);
-      objects.set(key, { text, etag });
+      objects.set(key, { data: typeof value === "string" ? new TextEncoder().encode(value) : value.slice(), etag });
       return { etag };
     }),
     delete: vi.fn<Bucket["delete"]>(async (key) => { objects.delete(key); }),
@@ -41,7 +46,7 @@ function fakeBucket() {
       const keys = [...objects.keys()].filter((key) => key.startsWith(prefix)).sort();
       const offset = Number(cursor ?? 0);
       const objectsPage = keys.slice(offset, offset + limit).map((key) => ({
-        key, size: new TextEncoder().encode(objects.get(key)!.text).byteLength, uploaded: new Date("2026-01-02"),
+        key, size: objects.get(key)!.data.byteLength, uploaded: new Date("2026-01-02"),
       }));
       return offset + limit < keys.length
         ? { objects: objectsPage, truncated: true, cursor: String(offset + limit) }
@@ -107,6 +112,203 @@ function fixture() {
 
 afterEach(() => vi.unstubAllGlobals());
 
+const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aG1sAAAAASUVORK5CYII=";
+const pngBytes = Uint8Array.from(Buffer.from(pngBase64, "base64"));
+const imageUrl = "https://images.example/reference.png?version=1";
+
+function dnsResponse(url: string, records = ["8.8.8.8"], ipv6: string[] = []) {
+  const type = Number(new URL(url).searchParams.get("type"));
+  return Response.json({ Status: 0, Answer: (type === 1 ? records : ipv6).map((data) => ({ type, data })) });
+}
+
+describe("input image MCP tools", () => {
+  it("downloads public HTTPS redirects, stores bytes and metadata, signs the GET, and keeps the Pod alive", async () => {
+    const { bucket, success, trackPod } = fixture();
+    await trackPod();
+    const redirected = "https://cdn.example/pose.png";
+    const request = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url.startsWith("https://cloudflare-dns.com/")) return dnsResponse(url);
+      if (url === imageUrl) {
+        expect(init?.redirect).toBe("manual");
+        return new Response(null, { status: 302, headers: { Location: redirected } });
+      }
+      if (url === redirected) return new Response(pngBytes, { headers: { "Content-Type": "image/png; binary=1" } });
+      expect(url).toBe(bridge + "/keepalive");
+      expect(init).toMatchObject({ method: "POST", headers: { Authorization: "Bearer bridge-token" } });
+      return Response.json({ idle_timeout_minutes: 15, idle_shutdown_seconds: 900 });
+    });
+    vi.stubGlobal("fetch", request);
+    const result = await success("upload_input_image", { filename: "pose.png", source_url: imageUrl });
+    expect(result).toMatchObject({ r2_key: "inputs/pose.png", size_bytes: pngBytes.length, content_type: "image/png" });
+    const signed = new URL(String(result.url));
+    expect(signed.origin).toBe("https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com");
+    expect(signed.pathname).toBe("/test-bucket/inputs/pose.png");
+    expect(signed.searchParams.get("X-Amz-Expires")).toBe("86400");
+    expect(signed.searchParams.get("X-Amz-Signature")).toMatch(/^[\da-f]{64}$/);
+    expect(bucket.put).toHaveBeenLastCalledWith("inputs/pose.png", pngBytes, { httpMetadata: { contentType: "image/png" } });
+    expect(request.mock.lastCall?.[0]).toBe(bridge + "/keepalive");
+    expect((await success("list_workflows", { assets: "inputs" })).assets).toMatchObject({
+      items: [{ key: "inputs/pose.png", size_bytes: pngBytes.length }],
+    });
+  });
+
+  it("accepts binary uploads above the regular RPC cap with no active Pod", async () => {
+    const { bucket, success } = fixture();
+    const request = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", request);
+    const bytes = Buffer.alloc(300 * 1024);
+    bytes.set(pngBytes);
+    expect(await success("upload_input_image", {
+      filename: "pose.PNG", base64_data: bytes.toString("base64"), content_type: "image/png",
+    })).toMatchObject({ r2_key: "inputs/pose.PNG", size_bytes: bytes.length });
+    expect(bucket.put).toHaveBeenCalledWith("inputs/pose.PNG", new Uint8Array(bytes), { httpMetadata: { contentType: "image/png" } });
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it("stores the upload even if the active Pod cannot be kept alive", async () => {
+    const { success, trackPod } = fixture();
+    await trackPod();
+    const request = vi.fn<typeof fetch>(async () => Response.json({ error: "Unavailable" }, { status: 503 }));
+    vi.stubGlobal("fetch", request);
+    expect(await success("upload_input_image", {
+      filename: "pose.png", base64_data: pngBase64, content_type: "image/png",
+    })).toMatchObject({ r2_key: "inputs/pose.png" });
+    expect(request.mock.lastCall?.[0]).toBe(bridge + "/keepalive");
+  });
+
+  it.each([
+    [{}, /exactly one/],
+    [{ source_url: imageUrl, base64_data: pngBase64 }, /exactly one/],
+    [{ base64_data: pngBase64 }, /content_type/],
+    [{ base64_data: pngBase64, content_type: "image/jpeg" }, /content_type/],
+    [{ base64_data: "bl!h", content_type: "image/png" }, /valid base64/],
+    [{ base64_data: "YWJjZA==", content_type: "image/png" }, /signature/],
+    [{ filename: "../pose.png", base64_data: pngBase64, content_type: "image/png" }, /filename/],
+  ] as const)("rejects invalid upload arguments (%j)", async (args, message) => {
+    const { bucket, failure } = fixture();
+    expect(await failure("upload_input_image", { filename: "pose.png", ...args })).toMatch(message);
+    expect(bucket.put).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["https://127.0.0.1/pose.png", "literal"],
+    ["https://[::1]/pose.png", "literal"],
+    ["http://images.example/pose.png", "literal"],
+    ["https://images.example:444/pose.png", "literal"],
+    [imageUrl, "private IPv4 answer"],
+    [imageUrl, "private IPv6 answer"],
+    [imageUrl, "private redirect"],
+  ])("blocks unsafe HTTPS uploads (%s, %s)", async (source_url, caseName) => {
+    const { bucket, failure } = fixture();
+    const request = vi.fn<typeof fetch>(async (input) => {
+      const url = String(input);
+      if (url.startsWith("https://cloudflare-dns.com/")) {
+        return dnsResponse(url, caseName === "private IPv4 answer" ? ["8.8.8.8", "192.168.1.1"] : ["8.8.8.8"],
+          caseName === "private IPv6 answer" ? ["fd00::1"] : []);
+      }
+      expect(caseName).toBe("private redirect");
+      expect(url).toBe(imageUrl);
+      return new Response(null, { status: 307, headers: { Location: "https://169.254.169.254/pose.png" } });
+    });
+    vi.stubGlobal("fetch", request);
+    expect(await failure("upload_input_image", { filename: "pose.png", source_url })).toMatch(/public HTTPS|public internet/);
+    expect(request).toHaveBeenCalledTimes(caseName === "literal" ? 0 : caseName === "private redirect" ? 3 : 2);
+    expect(bucket.put).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["wrong MIME type", () => new Response(pngBytes, { headers: { "Content-Type": "image/jpeg" } }), /Content-Type/],
+    ["wrong signature", () => new Response("not an image", { headers: { "Content-Type": "image/png" } }), /signature/],
+    ["oversized header", () => new Response(pngBytes, {
+      headers: { "Content-Type": "image/png", "Content-Length": String(MAX_UPLOAD_IMAGE_BYTES + 1) },
+    }), /20 MiB/],
+    ["incomplete body", () => new Response(pngBytes, {
+      headers: { "Content-Type": "image/png", "Content-Length": String(pngBytes.length + 1) },
+    }), /incomplete/],
+    ["oversized stream", () => new Response(new ReadableStream({
+      start(controller) {
+        const chunk = new Uint8Array(1024 ** 2);
+        for (let count = 0; count <= 20; count++) controller.enqueue(chunk);
+        controller.close();
+      },
+    }), { headers: { "Content-Type": "image/png" } }), /20 MiB/],
+  ] as const)("rejects a bad HTTPS response (%s)", async (_name, response, message) => {
+    const { bucket, failure } = fixture();
+    vi.stubGlobal("fetch", async (input: string) => input === imageUrl ? response() : dnsResponse(input));
+    expect(await failure("upload_input_image", { filename: "pose.png", source_url: imageUrl })).toMatch(message);
+    expect(bucket.put).not.toHaveBeenCalled();
+  });
+
+  it("enforces the decoded base64 size even when the encoded length fits", async () => {
+    const { bucket, failure } = fixture();
+    const base64_data = Buffer.alloc(MAX_UPLOAD_IMAGE_BYTES + 1).toString("base64");
+    expect(await failure("upload_input_image", { filename: "pose.png", content_type: "image/png", base64_data }))
+      .toMatch(/exceeds 20 MiB/);
+    expect(bucket.put).not.toHaveBeenCalled();
+  });
+
+  it("queues the pose preset and injects R2, output, and HTTPS slots into declared LoadImage inputs", async () => {
+    const { bucket, success, trackPod } = fixture();
+    await trackPod();
+    await bucket.put("inputs/pose.png", pngBytes);
+    const outputKey = `outputs/${generationId}/000.png`;
+    await bucket.put(outputKey, pngBytes);
+    const request = vi.fn<typeof fetch>(async (input) => String(input).startsWith("https://cloudflare-dns.com/")
+      ? dnsResponse(String(input)) : Response.json({ job_id: generationId, status: "queued" }, { status: 202 }));
+    vi.stubGlobal("fetch", request);
+    const submission = () => {
+      const [url, init] = request.mock.lastCall!;
+      expect(url).toBe(bridge + "/jobs");
+      return JSON.parse(String(init?.body));
+    };
+    expect(await success("submit_generation", {
+      workflow: "photo_zimage_pose_pro", input_images: { pose_image: "r2://inputs/pose.png" },
+    })).toEqual({ job_id: generationId, status: "queued" });
+    expect(submission()).toMatchObject({
+      workflow: { "30": { class_type: "LoadImage", inputs: { image: "{{pose_image}}" } } },
+      input_images: { pose_image: { r2_key: "inputs/pose.png" } },
+    });
+    await success("submit_generation", {
+      workflow_json: {
+        workflow: {
+          "1": { class_type: "LoadImage", inputs: { image: "local.png" } },
+          "2": { class_type: "LoadImage", inputs: { image: "{{reference}}" } },
+        },
+        parameters: { source: [{ node: "1", input: "image" }] },
+      },
+      input_images: { source: outputKey, reference: imageUrl },
+    });
+    expect(submission()).toMatchObject({
+      workflow: { "1": { inputs: { image: "{{source}}" } }, "2": { inputs: { image: "{{reference}}" } } },
+      input_images: { source: { r2_key: outputKey }, reference: { url: imageUrl } },
+    });
+    expect(bucket.head.mock.calls).toEqual([["inputs/pose.png"], [outputKey]]);
+    expect(request.mock.calls.some(([url]) => url === imageUrl)).toBe(false);
+  });
+
+  it("rejects unsafe, missing, empty and oversized submit sources before sending a job", async () => {
+    const { bucket, failure, trackPod } = fixture();
+    await trackPod();
+    bucket.head.mockImplementation(async (key) => key === "outputs/oversize.png" ? { size: MAX_STAGED_IMAGE_BYTES + 1 }
+      : key === "inputs/empty.png" ? { size: 0 } : null);
+    const request = vi.fn<typeof fetch>(async (input) => dnsResponse(String(input), ["10.0.0.1"]));
+    vi.stubGlobal("fetch", request);
+    for (const [source, error] of [
+      ["inputs/../pose.png", /safe PNG/], ["outputs/%2e%2e/pose.png", /safe PNG/],
+      ["inputs/png", /safe PNG/], ["models/pose.png", /safe PNG/], ["https://127.0.0.1/pose.png", /public HTTPS/],
+      [imageUrl, /public internet/], ["inputs/missing.png", /not found/],
+      ["outputs/oversize.png", /25 MiB/], ["inputs/empty.png", /nonempty/],
+    ] as const) {
+      expect(await failure("submit_generation", {
+        workflow: "photo_zimage_pose_pro", input_images: { pose_image: source },
+      })).toMatch(error);
+    }
+    expect(bucket.head.mock.calls).toEqual([["inputs/missing.png"], ["outputs/oversize.png"], ["inputs/empty.png"]]);
+    expect(request.mock.calls.every(([url]) => String(url).startsWith("https://cloudflare-dns.com/"))).toBe(true);
+  });
+});
+
 describe("Worker HTTP and MCP tools", () => {
   it.each(["default", "injected"])("calls RunPod and the sidecar with a Workers-compatible %s fetch", async (mode) => {
     const { env, bucket } = fixture();
@@ -171,7 +373,7 @@ describe("Worker HTTP and MCP tools", () => {
     const { result } = await response.json();
     expect(result.tools.map(({ name }: { name: string }) => name)).toEqual([
       "list_workflows", "get_preset", "save_workflow", "save_profile", "start_comfyui", "get_status", "keep_alive",
-      "submit_generation", "get_generation_result", "download_model_to_r2", "pull_from_r2", "sync_to_r2",
+      "submit_generation", "upload_input_image", "get_generation_result", "download_model_to_r2", "pull_from_r2", "sync_to_r2",
       "open_webui_url", "stop_comfyui",
     ]);
     expect(await success("list_workflows")).toMatchObject({
@@ -182,6 +384,7 @@ describe("Worker HTTP and MCP tools", () => {
         { name: "photo_zimage", description: expect.any(String), source: "bundled" },
         { name: "photo_chroma_pro", description: expect.any(String), source: "bundled" },
         { name: "photo_zimage_pro", description: expect.any(String), source: "bundled" },
+        { name: "photo_zimage_pose_pro", description: expect.any(String), source: "bundled" },
       ]) },
       profiles: { items: expect.arrayContaining([
         { name: "default", description: expect.any(String), source: "bundled" },
@@ -190,6 +393,7 @@ describe("Worker HTTP and MCP tools", () => {
         { name: "photo_zimage", description: expect.any(String), source: "bundled" },
         { name: "photo_chroma_pro", description: expect.any(String), source: "bundled" },
         { name: "photo_zimage_pro", description: expect.any(String), source: "bundled" },
+        { name: "photo_zimage_pose_pro", description: expect.any(String), source: "bundled" },
       ]) },
     });
     await bucket.put("workflows/custom.json", JSON.stringify(workflow));
@@ -598,20 +802,21 @@ describe("R2 presets and hot-loading models", () => {
     }));
   });
 
-  it.each(["ultralytics/bbox", "ultralytics/bbox/portraits"])(
+  it.each(["ultralytics/bbox", "ultralytics/bbox/portraits", "model_patches"])(
     "queues and registers a download in category %s", async (category) => {
       const { bucket, success, trackPod } = fixture();
       await trackPod();
       const request = vi.fn<typeof fetch>(async () => Response.json({ job_id: downloadId, status: "queued" }, { status: 202 }));
       vi.stubGlobal("fetch", request);
-      const download = { url: "https://models.example/face_yolov8m.pt", category, filename: "face_yolov8m.pt" };
+      const filename = category === "model_patches" ? "controlnet.safetensors" : "face_yolov8m.pt";
+      const download = { url: `https://models.example/${filename}`, category, filename };
       expect(await success("download_model_to_r2", { ...download, add_to_profile: "detectors" }))
         .toEqual({ job_id: downloadId, status: "queued" });
       expect(request).toHaveBeenCalledWith(bridge + "/models/download", expect.objectContaining({
         method: "POST", body: JSON.stringify(download),
       }));
       expect(await (await bucket.get("profiles/detectors.json"))?.json()).toEqual({
-        models: [{ path: `${category}/face_yolov8m.pt`, optional: false }],
+        models: [{ path: `${category}/${filename}`, optional: false }],
       });
     },
   );

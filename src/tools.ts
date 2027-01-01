@@ -3,12 +3,14 @@ import type { Env } from "./config";
 import { keepAliveInput, Lifecycle, PodBridgeError, slug, startInput } from "./lifecycle";
 import { makePresigner, MAX_WORKFLOW_BYTES, putJson, readJson } from "./r2";
 import { parameterShape, patchWorkflow } from "./workflow";
+import { imageKey, inputImagesSchema, MAX_STAGED_IMAGE_BYTES, publicImageUrl, readUploadImage, uploadImageSchema } from "./input-images";
 import sdxl from "../presets/workflows/sdxl_txt2img.json";
 import photoSdxl from "../presets/workflows/photo_sdxl.json";
 import photoChroma from "../presets/workflows/photo_chroma.json";
 import photoChromaPro from "../presets/workflows/photo_chroma_pro.json";
 import photoZimage from "../presets/workflows/photo_zimage.json";
 import photoZimagePro from "../presets/workflows/photo_zimage_pro.json";
+import photoZimagePosePro from "../presets/workflows/photo_zimage_pose_pro.json";
 import flux from "../presets/workflows/flux_txt2img.json";
 import wan from "../presets/workflows/wan_txt2video.json";
 import defaultProfile from "../presets/profiles/default.json";
@@ -18,24 +20,25 @@ import photoChromaProfile from "../presets/profiles/photo_chroma.json";
 import photoChromaProProfile from "../presets/profiles/photo_chroma_pro.json";
 import photoZimageProfile from "../presets/profiles/photo_zimage.json";
 import photoZimageProProfile from "../presets/profiles/photo_zimage_pro.json";
+import photoZimagePoseProProfile from "../presets/profiles/photo_zimage_pose_pro.json";
 import fluxProfile from "../presets/profiles/flux_dev.json";
 import wanProfile from "../presets/profiles/wan_video.json";
 
 const workflows: Record<string, { description: string }> = {
   sdxl_txt2img: sdxl, photo_sdxl: photoSdxl, photo_chroma: photoChroma, photo_zimage: photoZimage,
-  photo_chroma_pro: photoChromaPro, photo_zimage_pro: photoZimagePro,
+  photo_chroma_pro: photoChromaPro, photo_zimage_pro: photoZimagePro, photo_zimage_pose_pro: photoZimagePosePro,
   flux_txt2img: flux, wan_txt2video: wan,
 };
 const profiles: Record<string, { description: string }> = {
   default: defaultProfile, sdxl_illustrious: illustrious, photo_sdxl: photoSdxlProfile,
   photo_chroma: photoChromaProfile, photo_zimage: photoZimageProfile,
-  photo_chroma_pro: photoChromaProProfile, photo_zimage_pro: photoZimageProProfile,
+  photo_chroma_pro: photoChromaProProfile, photo_zimage_pro: photoZimageProProfile, photo_zimage_pose_pro: photoZimagePoseProProfile,
   flux_dev: fluxProfile, wan_video: wanProfile,
 };
 const cursor = z.string().min(1).max(8192).optional();
 const listInput = z.object({
   workflow_cursor: cursor, profile_cursor: cursor,
-  assets: z.enum(["models", "outputs"]).optional(), asset_cursor: cursor,
+  assets: z.enum(["models", "outputs", "inputs"]).optional(), asset_cursor: cursor,
   limit: z.number().int().min(1).max(100).default(50),
 });
 const presetInput = z.object({ kind: z.enum(["workflow", "profile"]), name: slug });
@@ -58,7 +61,9 @@ const saveProfileInput = z.object({
 const storedProfile = z.looseObject({ models: z.array(z.looseObject(modelEntry)).max(500) });
 const maxProfileBytes = 512 * 1024;
 const statusInput = z.object({ keep_alive: z.boolean().default(false) });
-const submitInput = z.object({ workflow: slug.optional(), workflow_json: z.unknown().optional(), ...parameterShape });
+const submitInput = z.object({
+  workflow: slug.optional(), workflow_json: z.unknown().optional(), input_images: inputImagesSchema, ...parameterShape,
+});
 const jobId = z.uuidv4();
 const resultInput = z.object({
   job_id: jobId, offset: z.number().int().min(0).max(500).default(0),
@@ -179,7 +184,7 @@ async function enqueue(context: ToolContext, path: string, body: unknown) {
 }
 
 async function submit(context: ToolContext, input: z.infer<typeof submitInput>) {
-  const { workflow, workflow_json, ...params } = input;
+  const { workflow, workflow_json, input_images = {}, ...params } = input;
   if ((workflow !== undefined) === (workflow_json !== undefined)) {
     throw new Error("Provide exactly one of workflow or workflow_json.");
   }
@@ -191,7 +196,30 @@ async function submit(context: ToolContext, input: z.infer<typeof submitInput>) 
   } else {
     source = parseWorkflowJson(source);
   }
-  return enqueue(context, "/jobs", { workflow: patchWorkflow(source, params) });
+  const slots = Object.entries(input_images);
+  const graph = patchWorkflow(source, params, slots.map(([slot]) => slot));
+  const images = await Promise.all(slots.map(async ([slot, source]) => {
+    if (/^https:/i.test(source)) return [slot, { url: await publicImageUrl(source) }] as const;
+    const key = imageKey(source);
+    const object = await context.env.R2_BUCKET.head(key);
+    if (!object) throw new Error(`R2 input image for "${slot}" was not found.`);
+    if (!object.size || object.size > MAX_STAGED_IMAGE_BYTES) {
+      throw new Error(`R2 input image for "${slot}" must be nonempty and at most 25 MiB.`);
+    }
+    return [slot, { r2_key: key }] as const;
+  }));
+  return enqueue(context, "/jobs", { workflow: graph, ...(images.length && { input_images: Object.fromEntries(images) }) });
+}
+
+async function uploadInputImage({ env, lifecycle }: ToolContext, input: z.infer<typeof uploadImageSchema>) {
+  const { data, contentType } = await readUploadImage(input);
+  const r2_key = `inputs/${input.filename}`;
+  const url = await makePresigner(env)("GET", r2_key);
+  if (!await env.R2_BUCKET.put(r2_key, data, { httpMetadata: { contentType } })) {
+    throw new Error("Could not save the input image to R2.");
+  }
+  await lifecycle.tryKeepAlive();
+  return { r2_key, size_bytes: data.length, content_type: contentType, url };
 }
 
 async function addModelToProfile(env: Env, name: string, path: string, optional: boolean) {
@@ -271,7 +299,7 @@ async function result({ env, lifecycle }: ToolContext, input: z.infer<typeof res
 
 export const tools = {
   list_workflows: {
-    schema: listInput, description: "List workflow templates and model profiles. Optionally list R2 models or outputs with an asset cursor.",
+    schema: listInput, description: "List workflow templates and model profiles. Optionally list R2 models, outputs, or reusable inputs with an asset cursor.",
     handle: list,
   },
   get_preset: {
@@ -299,15 +327,19 @@ export const tools = {
     handle: (context: ToolContext, input: z.infer<typeof keepAliveInput>) => context.lifecycle.keepAlive(input),
   },
   submit_generation: {
-    schema: submitInput, description: "Queue a ComfyUI API workflow from a named template or raw workflow_json. Poll the returned job ID.",
+    schema: submitInput, description: "Queue a ComfyUI API workflow. Optional input_images maps LoadImage slots (e.g. pose_image for photo_zimage_pose_pro) to inputs/ or outputs/ R2 keys, or public HTTPS image URLs. Poll the returned job ID.",
     handle: submit,
+  },
+  upload_input_image: {
+    schema: uploadImageSchema, description: "Save or replace inputs/<filename> in R2 for reuse. Provide a PNG, JPEG, or WebP filename and one public source_url or base64_data with matching content_type. Limit 20 MiB. Returns the R2 key and a 24-hour GET URL.",
+    handle: uploadInputImage,
   },
   get_generation_result: {
     schema: resultInput, description: "Poll a generation, model download, model pull or sync job. Completed media has direct 24-hour R2 URLs and optional thumbnails. Use next_offset to page.",
     handle: result,
   },
   download_model_to_r2: {
-    schema: downloadInput, description: "R2 is passive object storage. The active RunPod Pod uses its gigabit connection to download a public HTTPS model and upload it directly to R2. Optionally register it with add_to_profile. Supports Bearer auth and SHA-256. Poll the returned job ID.",
+    schema: downloadInput, description: "Download a public HTTPS model through the active RunPod Pod and upload it to R2. Use category model_patches for native ComfyUI patches. Optionally register it with add_to_profile. Supports Bearer auth and SHA-256. Poll the returned job ID.",
     handle: downloadModel,
   },
   pull_from_r2: {

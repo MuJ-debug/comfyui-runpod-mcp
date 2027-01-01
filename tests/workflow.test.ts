@@ -4,6 +4,10 @@ import photoChroma from "../presets/workflows/photo_chroma.json";
 import photoChromaPro from "../presets/workflows/photo_chroma_pro.json";
 import photoZimage from "../presets/workflows/photo_zimage.json";
 import photoZimagePro from "../presets/workflows/photo_zimage_pro.json";
+import photoZimagePosePro from "../presets/workflows/photo_zimage_pose_pro.json";
+import chromaProfile from "../presets/profiles/photo_chroma_pro.json";
+import zimageProfile from "../presets/profiles/photo_zimage_pro.json";
+import poseProfile from "../presets/profiles/photo_zimage_pose_pro.json";
 import { patchWorkflow } from "../src/workflow";
 
 describe("photo_sdxl preset", () => {
@@ -193,7 +197,7 @@ describe("Pro photo presets", () => {
       } },
       "19": { class_type: "UpscaleModelLoader", inputs: { model_name: "4x-UltraSharp.pth" } },
       "20": { class_type: "UltimateSDUpscale", inputs: {
-        ...refinement, image: ["18", 0], upscale_model: ["19", 0], upscale_by: 1.5,
+        ...refinement, image: ["29", 0], upscale_model: ["19", 0], upscale_by: 1.5,
         steps: test.upscaleSteps, denoise: test.upscaleDenoise, tile_width: 1024, tile_height: 1024,
         mode_type: "Chess", seam_fix_mode: "Band Pass", seam_fix_denoise: 0.22, batch_size: 1,
       } },
@@ -237,7 +241,122 @@ describe("Pro photo presets", () => {
   });
 });
 
+describe("Pro graph and profile schemas", () => {
+  const outputCounts: Record<string, number> = {
+    CheckpointLoaderSimple: 3, LoraLoaderModelOnly: 1, UNETLoader: 1, CLIPLoader: 1, VAELoader: 1,
+    T5TokenizerOptions: 1, ModelSamplingAuraFlow: 1, CLIPTextEncode: 1, ConditioningZeroOut: 1,
+    EmptyLatentImage: 1, EmptySD3LatentImage: 1, CFGGuider: 1, KSamplerSelect: 1, DetailDaemonSamplerNode: 1,
+    BasicScheduler: 1, BetaSamplingScheduler: 1, RandomNoise: 1, SamplerCustomAdvanced: 2, VAEDecode: 1,
+    UltralyticsDetectorProvider: 2, SAMLoader: 1, FaceDetailer: 6, UpscaleModelLoader: 1, UltimateSDUpscale: 1,
+    SaveImage: 0, LoadImage: 2, DWPreprocessor: 2, ModelPatchLoader: 1, ZImageFunControlnet: 1, ImpactConditionalBranch: 1,
+  };
+  const modelInputs: Record<string, [category: string, input: string]> = {
+    CheckpointLoaderSimple: ["checkpoints", "ckpt_name"], LoraLoaderModelOnly: ["loras", "lora_name"],
+    UNETLoader: ["diffusion_models", "unet_name"], CLIPLoader: ["text_encoders", "clip_name"],
+    VAELoader: ["vae", "vae_name"], UpscaleModelLoader: ["upscale_models", "model_name"],
+    UltralyticsDetectorProvider: ["ultralytics", "model_name"], SAMLoader: ["sams", "model_name"],
+    ModelPatchLoader: ["model_patches", "name"],
+  };
+  const faceInputs = ("image model clip vae guide_size guide_size_for max_size seed steps cfg sampler_name scheduler " +
+    "positive negative denoise feather noise_mask force_inpaint bbox_threshold bbox_dilation bbox_crop_factor " +
+    "sam_detection_hint sam_dilation sam_threshold sam_bbox_expansion sam_mask_hint_threshold sam_mask_hint_use_negative " +
+    "drop_size bbox_detector wildcard cycle sam_model_opt").split(" ").sort();
+  type Node = { class_type: string; inputs: Record<string, unknown> };
+
+  it.each([
+    { name: "photo_zimage_pro", preset: photoZimagePro, profile: zimageProfile },
+    { name: "photo_chroma_pro", preset: photoChromaPro, profile: chromaProfile },
+    { name: "photo_zimage_pose_pro", preset: photoZimagePosePro, profile: poseProfile },
+  ])("validates all model paths and references in $name", ({ preset, profile }) => {
+    const graph = patchWorkflow(preset) as Record<string, Node>;
+    const models = new Set<string>();
+    const visited = new Set<string>();
+    const visiting = new Set<string>();
+    function visit(id: string) {
+      expect(visiting.has(id), `cycle at node ${id}`).toBe(false);
+      if (visited.has(id)) return;
+      visiting.add(id);
+      const node = graph[id];
+      expect(outputCounts).toHaveProperty(node.class_type);
+      const model = modelInputs[node.class_type];
+      if (model) models.add(`${model[0]}/${node.inputs[model[1]]}`);
+      for (const [input, value] of Object.entries(node.inputs)) {
+        if (!Array.isArray(value)) continue;
+        const [source, output] = value;
+        expect(value, `${id}.${input}`).toHaveLength(2);
+        expect(typeof source, `${id}.${input}`).toBe("string");
+        expect(graph, `${id}.${input}`).toHaveProperty(source);
+        expect(Number.isInteger(output), `${id}.${input}`).toBe(true);
+        expect(output, `${id}.${input}`).toBeGreaterThanOrEqual(0);
+        expect(output, `${id}.${input}`).toBeLessThan(outputCounts[graph[source].class_type]);
+        visit(source);
+      }
+      visiting.delete(id);
+      visited.add(id);
+    }
+    visit("21");
+    expect(visited.size).toBe(Object.keys(graph).length);
+    expect([...models].sort()).toEqual(profile.models.filter(({ optional }) => !optional).map(({ path }) => path).sort());
+    expect(JSON.stringify(graph)).not.toContain("{{");
+
+    const detailers = ["18", "23", "25", "27", "29"];
+    const detectors = ["16", "22", "24", "26", "28"];
+    const filenames = ["face_yolov8m.pt", "hand_yolov8s.pt", "female_breast-v4.2.pt", "vagina-v3.2.pt", "penis.pt"];
+    expect(Object.entries(graph).filter(([, node]) => node.class_type === "FaceDetailer").map(([id]) => id)).toEqual(detailers);
+    for (const [index, id] of detailers.entries()) {
+      expect(Object.keys(graph[id].inputs).sort()).toEqual(faceInputs);
+      expect(graph[id].inputs).toMatchObject({
+        image: [detailers[index - 1] ?? "15", 0], model: ["5", 0],
+        bbox_detector: [detectors[index], 0], sam_model_opt: ["17", 0],
+        guide_size_for: true, noise_mask: true, force_inpaint: index > 0, sam_mask_hint_use_negative: "False",
+      });
+      expect(graph[detectors[index]]).toEqual({
+        class_type: "UltralyticsDetectorProvider", inputs: { model_name: `bbox/${filenames[index]}` },
+      });
+    }
+    expect(graph["20"].inputs).toMatchObject({ image: ["29", 0], model: ["5", 0] });
+  });
+
+  it("validates the pose branch and supplies the patched model only to base sampling", () => {
+    const graph = patchWorkflow(photoZimagePosePro, {}, ["pose_image"]);
+    expect(graph["30"]).toEqual({ class_type: "LoadImage", inputs: { image: "{{pose_image}}" } });
+    expect(graph["31"]).toEqual({ class_type: "DWPreprocessor", inputs: {
+      image: ["30", 0], detect_hand: "enable", detect_body: "enable", detect_face: "enable", resolution: 1024,
+      bbox_detector: "yolox_l.torchscript.pt", pose_estimator: "dw-ll_ucoco_384_bs5.torchscript.pt",
+      scale_stick_for_xinsr_cn: "disable",
+    } });
+    expect(graph["32"]).toEqual({ class_type: "ModelPatchLoader", inputs: {
+      name: photoZimagePosePro.defaults.controlnet_patch,
+    } });
+    expect(graph["33"]).toEqual({ class_type: "ZImageFunControlnet", inputs: {
+      model: ["5", 0], model_patch: ["32", 0], vae: ["1", 2], image: ["34", 0], strength: 0.75,
+    } });
+    expect(graph["34"]).toEqual({ class_type: "ImpactConditionalBranch", inputs: {
+      cond: true, tt_value: ["31", 0], ff_value: ["30", 0],
+    } });
+    expect(graph["9"]).toMatchObject({ class_type: "CFGGuider", inputs: { model: ["33", 0] } });
+    expect(patchWorkflow(photoZimagePosePro, { extra_params: { extract_pose: false, controlnet_strength: 0.5 } })).toMatchObject({
+      "33": { inputs: { strength: 0.5 } }, "34": { inputs: { cond: false } },
+    });
+  });
+});
+
 describe("workflow parameter injection", () => {
+  it("binds image slots only to direct LoadImage.image declarations", () => {
+    const load = { class_type: "LoadImage", inputs: { image: "{{reference}}" } };
+    expect(patchWorkflow({ "1": load, "2": load }, {}, ["reference"])).toEqual({ "1": load, "2": load });
+    expect(() => patchWorkflow({ "1": load }, {}, ["unused"])).toThrow(/Missing workflow parameter/);
+    expect(() => patchWorkflow({ "1": load }, {}, ["prompt"])).toThrow(/conflicting/);
+    expect(() => patchWorkflow({ "1": load }, { extra_params: { reference: "old.png" } }, ["reference"]))
+      .toThrow(/conflicting/);
+    expect(() => patchWorkflow({ "1": { class_type: "Other", inputs: { image: "{{reference}}" } } }, {}, ["reference"]))
+      .toThrow(/must target LoadImage.image/);
+    expect(() => patchWorkflow({ "1": load, "2": { class_type: "Other", inputs: { config: ["{{reference}}"] } } }, {}, ["reference"]))
+      .toThrow(/must target LoadImage.image/);
+    expect(() => patchWorkflow({ "1": load, "2": { class_type: "LoadImage", inputs: { image: "{{other}}" } } },
+      { extra_params: { other: "{{reference}}" } }, ["reference"])).toThrow(/directly on LoadImage.image/);
+    expect(() => patchWorkflow({ "1": load }, {}, ["reference", "unused"])).toThrow(/does not declare parameter "unused"/);
+  });
   it("injects all standard parameters and typed nested extras without modifying the source", () => {
     const source = {
       workflow: {

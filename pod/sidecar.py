@@ -18,6 +18,7 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
+from input_images import stage_input_images, validate_sources
 from model_download import download, parse_url
 from storage import (
     BOOTSTRAP_STATE, COMFY_DIR, MODEL_FILENAME, SLUG, STATE_DIR, JobError,
@@ -110,12 +111,35 @@ def thumbnail(path, target):
 
 
 def generation(runtime, job_id, body):
+    staged = []
+    safe_to_remove = True
     try:
-        submitted = comfy("/prompt", {"prompt": body["workflow"], "client_id": job_id})
-    except HTTPError as error:
-        if error.code in {400, 422}:
-            raise JobError("ComfyUI rejected the graph. Check model filenames and node inputs in ComfyUI logs.") from error
-        raise JobError(f"ComfyUI prompt submission returned HTTP {error.code}.") from error
+        workflow = body["workflow"]
+        stage_input_images(COMFY_DIR / "input", job_id, workflow, body.get("input_images", {}), staged)
+        safe_to_remove = False
+        try:
+            submitted = comfy("/prompt", {"prompt": workflow, "client_id": job_id})
+        except HTTPError as error:
+            if error.code in {400, 422}:
+                safe_to_remove = True
+                raise JobError("ComfyUI rejected the graph. Check model filenames and node inputs in ComfyUI logs.") from error
+            raise JobError(f"ComfyUI prompt submission returned HTTP {error.code}.") from error
+        history, failed = wait_for_generation(runtime, job_id, submitted)
+        safe_to_remove = True
+        if failed:
+            raise JobError("ComfyUI execution failed or was interrupted. Check the ComfyUI pod logs.")
+    finally:
+        # Retain files if the prompt may still be queued or running after a bridge timeout.
+        if safe_to_remove:
+            for path in staged:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    log.warning("Could not remove a staged input for job %s.", job_id)
+    return collect_outputs(runtime, job_id, history)
+
+
+def wait_for_generation(runtime, job_id, submitted):
     prompt_id = submitted.get("prompt_id")
     if not isinstance(prompt_id, str) or not JOB_ID.fullmatch(prompt_id):
         raise JobError("ComfyUI did not return a valid prompt ID.")
@@ -132,13 +156,14 @@ def generation(runtime, job_id, body):
                 isinstance(message, (list, tuple)) and message and message[0] in {"execution_error", "execution_interrupted"}
                 for message in status.get("messages", [])
             ):
-                raise JobError("ComfyUI execution failed or was interrupted. Check the ComfyUI pod logs.")
+                return history, True
             if status.get("completed") or status.get("status_str") == "success":
-                break
+                return history, False
         time.sleep(2)
-    else:
-        raise JobError("Timed out waiting for ComfyUI history.")
+    raise JobError("Timed out waiting for ComfyUI history.")
 
+
+def collect_outputs(runtime, job_id, history):
     runtime.update(job_id, status="uploading")
     outputs = []
     with tempfile.TemporaryDirectory(dir=STATE_DIR) as temporary:
@@ -482,6 +507,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RequestError(503, "ComfyUI is still starting. Poll get_status before submitting.")
                 if not isinstance(body.get("workflow"), dict) or not body["workflow"]:
                     raise RequestError(400, "Provide a nonempty API-format workflow object.")
+                validate_sources(body.get("input_images", {}))
                 job = runtime.submit("generation", generation, body)
             elif self.path == "/models/download":
                 if phase not in {"starting_comfyui", "ready"}:

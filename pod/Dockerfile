@@ -6,10 +6,10 @@ ARG COMFYUI_REF=v0.36.0
 ENV COMFYUI_REF=${COMFYUI_REF} COMFY_DIR=/opt/ComfyUI PYTHONUNBUFFERED=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    apache2-utils ca-certificates curl ffmpeg git libgl1 libglib2.0-0 tini \
+    apache2-utils ca-certificates curl ffmpeg git libgl1 libglib2.0-0 tini util-linux \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=proxy /usr/bin/caddy /usr/local/bin/caddy
-COPY pod/bootstrap.sh pod/Caddyfile pod/requirements.txt pod/sidecar.py pod/storage.py pod/model_download.py /opt/comfy-bridge/
+COPY pod/bootstrap.sh pod/Caddyfile pod/requirements.txt pod/sidecar.py pod/storage.py pod/model_download.py pod/input_images.py /opt/comfy-bridge/
 COPY presets/profiles/ /opt/comfy-bridge/profiles/
 RUN bash /opt/comfy-bridge/bootstrap.sh --install \
     && python3 -m pip check \

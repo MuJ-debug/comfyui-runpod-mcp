@@ -27,7 +27,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const placeholder = /^\{\{([a-zA-Z][a-zA-Z0-9_]{0,63})\}\}$/;
 
-export function patchWorkflow(source: unknown, params: Params = {}) {
+export function patchWorkflow(source: unknown, params: Params = {}, imageSlots: string[] = []) {
   if (!isRecord(source)) throw new Error("Provide a ComfyUI API-format graph or a workflow manifest.");
   const wrapped = Object.hasOwn(source, "workflow") &&
     (!isRecord(source.workflow) || !Object.hasOwn(source.workflow, "class_type"));
@@ -38,6 +38,13 @@ export function patchWorkflow(source: unknown, params: Params = {}) {
   }
   const values = new Map(Object.entries(definition.defaults));
   const supplied = new Set<string>();
+  const images = new Set(imageSlots);
+  for (const key of images) {
+    if (!parameter.test(key) || reserved.has(key) || Object.hasOwn(coreParams.shape, key) ||
+      Object.hasOwn(params.extra_params ?? {}, key)) {
+      throw new Error(`Invalid or conflicting input image slot "${key}".`);
+    }
+  }
   const { extra_params = {}, ...standard } = params;
   if (Object.keys(extra_params).length > 64) throw new Error("At most 64 extra parameters are supported.");
   for (const key of Object.keys(extra_params)) {
@@ -73,6 +80,7 @@ export function patchWorkflow(source: unknown, params: Params = {}) {
     if (depth > 40) throw new Error("Workflow input nesting exceeds 40 levels.");
     const key = typeof value === "string" ? placeholder.exec(value)?.[1] : undefined;
     if (key) {
+      if (images.has(key)) throw new Error(`Input image slot "${key}" must target LoadImage.image.`);
       if (!values.has(key)) throw new Error(`Missing workflow parameter "${key}".`);
       used.add(key);
       return values.get(key);
@@ -90,11 +98,27 @@ export function patchWorkflow(source: unknown, params: Params = {}) {
     }
     for (const [input, value] of Object.entries(item.inputs)) {
       const key = designated.get(node)?.get(input);
-      item.inputs[input] = key && values.has(key) ? values.get(key) : resolve(value);
+      const imageKey = key && (values.has(key) || images.has(key)) ? key :
+        typeof value === "string" ? placeholder.exec(value)?.[1] : undefined;
+      if (imageKey && images.has(imageKey)) {
+        if (item.class_type !== "LoadImage" || input !== "image") {
+          throw new Error(`Input image slot "${imageKey}" must target LoadImage.image.`);
+        }
+        // The Pod replaces this slot with its job-local filename once it verifies the file format.
+        item.inputs[input] = `{{${imageKey}}}`;
+        used.add(imageKey);
+        continue;
+      }
+      const resolved = key && values.has(key) ? values.get(key) : resolve(value);
+      if (item.class_type === "LoadImage" && input === "image" && typeof resolved === "string" &&
+        images.has(placeholder.exec(resolved)?.[1] ?? "")) {
+        throw new Error("Declare an input image slot directly on LoadImage.image.");
+      }
+      item.inputs[input] = resolved;
       if (key && values.has(key)) used.add(key);
     }
   }
-  for (const key of supplied) {
+  for (const key of [...supplied, ...images]) {
     if (!used.has(key)) throw new Error(`Workflow does not declare parameter "${key}".`);
   }
   if (new TextEncoder().encode(JSON.stringify(graph)).length > MAX_WORKFLOW_BYTES) {

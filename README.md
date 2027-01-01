@@ -69,14 +69,15 @@ Pod 端口说明：
 
 | 工具名 | 用途 | 主要参数 |
 |---|---|---|
-| `list_workflows` | 列出 R2 中的工作流模板、模型 profile；可选列出 R2 中的模型或成品对象。 | `workflow_cursor`、`profile_cursor`、`asset_cursor`：分页游标（1–8192 字符，可选）；<br>`assets`：`"models"` 或 `"outputs"`（可选）；<br>`limit`：每页数量 1–100，默认 `50` |
+| `list_workflows` | 列出工作流模板、模型 profile，可选列出 R2 资源。 | `workflow_cursor`、`profile_cursor`、`asset_cursor`（可选）；<br>`assets` 可选 `"models"`、`"outputs"` 或 `"inputs"`；<br>`limit` 每页 1–100，默认 `50` |
 | `get_preset` | 读取预设的完整 `content`。优先读取 R2，缺失时读取内置预设。响应包含 `key` 和 `source`。 | `kind`（`"workflow"` 或 `"profile"`）、`name` |
 | `save_workflow` | 校验并保存 API 工作流图或包装格式到 R2（上限 256 KiB）。 | `name`、`workflow_json`（对象或 JSON 字符串）、`overwrite`（默认 `true`） |
 | `save_profile` | 保存模型 profile 到 R2，返回 `model_count`。 | `name`、`description`（可选，最多 500 字符）、`models`（最多 200 项，每项包含 `path` 和 `optional`，后者默认 `false`）、`overwrite`（默认 `true`） |
 | `start_comfyui` | 在 RunPod Secure Cloud 按 GPU 优先级创建或复用当前 Pod；**立即返回**，不等待 ComfyUI 就绪。 | `profile`：profile 名（默认 `"default"`）；<br>`gpu_preference`：单个 GPU 名称字符串，或 1–8 个 GPU 名称的数组（可选，覆盖默认顺序）；<br>`idle_timeout_minutes`：1–1440（可选，默认取 Worker 的 `IDLE_TIMEOUT_MINUTES` / 15）；<br>`container_disk_gb`：20–2000，默认 `100`；<br>`force_new`：布尔值，默认 `false`（为 `true` 时终止并替换当前 Pod） |
 | `get_status` | 查看 RunPod 状态、ComfyUI 就绪阶段、队列深度、活跃任务数和闲置销毁倒计时。 | `keep_alive`（默认 `false`，交互时可传 `true` 重置倒计时） |
 | `keep_alive` | 重置当前 Pod 的闲置倒计时，返回 `status: "ok"`、当前超时分钟数和剩余秒数。 | `idle_timeout_minutes`（可选，整数 1–1440） |
-| `submit_generation` | 提交一个 ComfyUI 生成任务；返回 `{ job_id, status: "queued" }`，之后轮询 `get_generation_result`。 | `workflow`（模板名）或 `workflow_json`（API 格式工作流图、包装格式对象，或其 JSON 字符串）：**必须且只能提供一个**；<br>核心参数：`prompt`、`negative_prompt`、`width`、`height`、`steps`、`cfg`、`seed`、`batch_size`；<br>`extra_params`：自定义额外参数对象（最多 64 个） |
+| `submit_generation` | 提交 ComfyUI 生成任务，返回 `{ job_id, status: "queued" }`，之后轮询 `get_generation_result`。 | `workflow`（模板名）或 `workflow_json`（API 图、包装对象或 JSON 字符串）二选一；<br>核心参数包括 `prompt`、`negative_prompt`、`width`、`height`、`steps`、`cfg`、`seed`、`batch_size`；<br>`extra_params` 最多 64 个；`input_images` 最多 4 个 |
+| `upload_input_image` | 保存或覆盖 R2 中的 `inputs/<filename>`，返回 `r2_key`、`size_bytes`、`content_type` 和 24 小时预签名 `url`。Pod 停止时也可使用。 | `filename` 使用 `.png`、`.jpg`、`.jpeg` 或 `.webp`。传 `source_url`（公网 HTTPS）或 `base64_data`（纯 Base64）二选一。Base64 上传须提供与扩展名一致的 `content_type`。单张上限 20 MiB。 |
 | `get_generation_result` | 轮询生成、模型下载、模型拉取或同步任务；生成完成后返回成品元数据及 24 小时预签名链接，支持分页。 | `job_id`：UUID v4（必填）；<br>`offset`：0–500，默认 `0`；<br>`limit`：1–16，默认 `8` |
 | `download_model_to_r2` | 让 Pod 通过公网 HTTPS 下载模型并上传到 R2，可同时登记到 profile。返回 `{ job_id, status: "queued" }`。 | `url`（公开 HTTPS URL）、`category`、`filename`、`auth_token`（可选 Bearer Token）、`sha256`（可选）、`add_to_profile`（可选 profile 名）、`optional`（仅用于登记，默认 `false`） |
 | `pull_from_r2` | 将 R2 中已有的模型拉取到当前 Pod，无需重启。返回 `{ job_id, status: "queued" }`。 | `profile`（profile 名）、`paths`（1–50 个相对于 `models/` 的路径），至少传一项 |
@@ -135,16 +136,33 @@ Pod 端口说明：
 
 调试 `photo_zimage` 时，可在 `extra_params` 中从默认值 `lora1_strength: 0.45`（Amateur Photography）、`lora2_strength: 0.5`（NSFW Master）和 `lora3_strength: 0.5`（Detail Hands & Skin）开始，固定种子并逐个小幅调整。将任一强度设为 `0` 可关闭该 LoRA 的效果，仍需保留对应模型文件。`upscale_model` 与 `output_scale` 分别控制超分模型和最终缩放比例（默认 `4x-UltraSharp.pth`、`0.421875`）。
 
-### 四阶段 Pro 写实预设
+### Pro 写实预设
 
-Pod 镜像预装 Impact-Pack、Impact-Subpack、Detail-Daemon 和 UltimateSDUpscale。Pro 工作流在基础采样中使用 Detail Daemon 调整细节，再通过 FaceDetailer 修整人脸，最后用 Ultimate SD Upscale 进行 1.5 倍分块扩散放大。
+Pro 工作流用 Detail Daemon 进行基础采样，依次对脸、手、乳房、外阴和阴茎执行五段 FaceDetailer 修整，最后用 Ultimate SD Upscale 进行 1.5 倍分块扩散放大。每段使用各自的检测器和共享的 SAM 模型生成遮罩，仅在检测到目标时重绘。
 
 | Profile 与 workflow | 默认分辨率 | 基础模型 |
 |---|---|---|
 | `photo_zimage_pro` | 960 × 1440 → 1440 × 2160 | Z-Image-Turbo FP8 AIO 与三个 LoRA |
 | `photo_chroma_pro` | 896 × 1280 → 1344 × 1920 | Chroma1-HD FP8，支持 `negative_prompt` |
+| `photo_zimage_pose_pro` | 960 × 1440 → 1440 × 2160 | Z-Image-Turbo FP8 AIO、三个 LoRA 和 Union 2.1 ControlNet |
 
-启动前按同名 profile 将必需模型上传到 R2 的 `models/` 下。两个预设均需 `ultralytics/bbox/face_yolov8m.pt`、`sams/sam_vit_b_01ec64.pth` 和 `upscale_models/4x-UltraSharp.pth`，Pod 启动时通过 `s5cmd` 同步。提交时可通过 `extra_params` 调整 `detail_amount`、`face_denoise`、`upscale_denoise`、`upscale_by`，以及 Z-Image 的 `lora1_strength`、`lora2_strength`、`lora3_strength`。
+启动前，把同名 profile 中所有必需模型按原路径上传到 R2 的 `models/` 下。可用 `extra_params` 调整 `detail_amount`、`face_denoise`、`hand_denoise`、`anatomy_denoise`、`upscale_denoise`、`upscale_by` 和 Z-Image 的 LoRA 强度。
+
+Pose 版额外需要 `model_patches/` 下的 ControlNet 权重，可用 `download_model_to_r2` 的 `category: "model_patches"` 入库。镜像自带 DWPose 及其 TorchScript 权重。Pose 版在基础采样时使用 ControlNet，后续修整和放大使用基础模型及其 LoRA。传 `extra_params.extract_pose: false` 可直接使用预制姿势图，`extra_params.controlnet_strength` 可调整控制强度（默认 `0.75`）。
+
+### 提交参考图
+
+先用 `upload_input_image` 保存参考图，再把返回的 `r2_key` 传给 `input_images`。也可使用 `outputs/` 下已有的图片键或公网 HTTPS 图片 URL。Pod 会在生成前下载并校验单帧 PNG、JPEG 或 WebP，每张最多 25 MiB 和 2400 万像素。
+
+```json
+{
+  "workflow": "photo_zimage_pose_pro",
+  "input_images": { "pose_image": "inputs/pose.png" },
+  "prompt": "A candid photo of a florist carrying a crate of wildflowers"
+}
+```
+
+自定义 API 工作流可在 `LoadImage` 节点的 `image` 输入中使用完整占位符 `{{pose_image}}`，也可在包装格式的 `parameters` 中将 `pose_image` 映射到该输入。
 
 ---
 
@@ -455,6 +473,7 @@ Authorization: Bearer <MCP_AUTH_TOKEN>
 | `workflows/<name>.json` | 工作流模板 | `list_workflows` 列出；`submit_generation` 用 `workflow: "<name>"` 时优先读取这里 |
 | `profiles/<name>.json` | 模型 profile | `start_comfyui` 用 `profile: "<name>"` 时在 Pod 启动阶段读取并同步模型 |
 | `models/<category>/<filename>` 等 | 模型文件 | 例如 `models/checkpoints/my-sdxl.safetensors`、`models/diffusion_models/flux1-dev.safetensors`；启动时同步到 Pod 的 `/opt/ComfyUI/models/...` |
+| `inputs/<filename>` | 可复用参考图 | `upload_input_image` 保存，`submit_generation` 的 `input_images` 可按键引用 |
 | `outputs/<job_id>/<NNN>.<ext>` | 生成的图片/视频 | sidecar 按顺序命名（`000.png`、`001.mp4` 等），元数据保留原始文件名 |
 | `outputs/<job_id>/previews/<NNN>.jpg` | 图片缩略图 | 可选，图片输出时生成（最大 384×384 JPEG） |
 | `jobs/<job_id>.json` | 任务元数据 | 任务完成/失败后由 Pod 写入，供 `get_generation_result` 查询 |

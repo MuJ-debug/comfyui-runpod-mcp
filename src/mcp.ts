@@ -3,10 +3,13 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { Env } from "./config";
+import { MAX_BASE64_LENGTH } from "./input-images";
 import { Lifecycle } from "./lifecycle";
 import { tools } from "./tools";
 
 const MAX_REQUEST_BYTES = 288 * 1024;
+const MAX_UPLOAD_REQUEST_BYTES = MAX_BASE64_LENGTH + MAX_REQUEST_BYTES;
+const tooLarge = () => rpcError(413, -32600, "JSON request exceeds the tool request size limit.");
 
 function rpcError(status: number, code: number, message: string) {
   return Response.json({ jsonrpc: "2.0", error: { code, message }, id: null },
@@ -25,23 +28,28 @@ export async function handleMcp(request: Request, env: Env) {
   if (!reader) return rpcError(400, -32700, "Missing JSON request body.");
   const decoder = new TextDecoder("utf-8", { fatal: true });
   let parsedBody: unknown;
+  let size = 0;
   try {
-    let size = 0;
     let json = "";
     for (;;) {
       const chunk = await reader.read();
       if (chunk.done) break;
       size += chunk.value.byteLength;
-      if (size > MAX_REQUEST_BYTES) {
+      if (size > MAX_UPLOAD_REQUEST_BYTES) {
         await reader.cancel().catch(() => {});
-        return rpcError(413, -32600, "JSON request exceeds 288 KiB.");
+        return tooLarge();
       }
       json += decoder.decode(chunk.value, { stream: true });
     }
     parsedBody = JSON.parse(json + decoder.decode());
   } catch {
     await reader.cancel().catch(() => {});
+    if (size > MAX_REQUEST_BYTES) return tooLarge();
     return rpcError(400, -32700, "Invalid JSON request body.");
+  }
+  if (size > MAX_REQUEST_BYTES) {
+    const rpc = parsedBody as { method?: unknown; params?: { name?: unknown } } | null;
+    if (rpc?.method !== "tools/call" || rpc.params?.name !== "upload_input_image") return tooLarge();
   }
 
   const server = new McpServer({ name: "comfyui-runpod-mcp", version: "0.1.0" });
@@ -76,6 +84,7 @@ export async function handleMcp(request: Request, env: Env) {
   register("get_status", tools.get_status.schema, tools.get_status.description, tools.get_status.handle);
   register("keep_alive", tools.keep_alive.schema, tools.keep_alive.description, tools.keep_alive.handle);
   register("submit_generation", tools.submit_generation.schema, tools.submit_generation.description, tools.submit_generation.handle);
+  register("upload_input_image", tools.upload_input_image.schema, tools.upload_input_image.description, tools.upload_input_image.handle);
   register("get_generation_result", tools.get_generation_result.schema, tools.get_generation_result.description, tools.get_generation_result.handle);
   register("download_model_to_r2", tools.download_model_to_r2.schema, tools.download_model_to_r2.description, tools.download_model_to_r2.handle);
   register("pull_from_r2", tools.pull_from_r2.schema, tools.pull_from_r2.description, tools.pull_from_r2.handle);
